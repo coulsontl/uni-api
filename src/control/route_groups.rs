@@ -4,7 +4,7 @@ use crate::runtime::state::GatewayRuntime;
 use axum::http::{HeaderMap, StatusCode};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -23,6 +23,8 @@ pub(crate) struct Routing {
     access_programs_groups: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     token_verification_groups: BTreeMap<String, TokenVerification>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    group_body_overrides: BTreeMap<String, Map<String, Value>>,
     #[serde(default)]
     keys: BTreeMap<String, Key>,
     #[serde(default)]
@@ -134,6 +136,9 @@ enum Action {
         enabled: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token_verification: Option<TokenVerificationUpdate>,
+        // Absent preserves settings written by newer clients. An empty object clears them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body_overrides: Option<Map<String, Value>>,
     },
     CreateKey {
         name: String,
@@ -193,6 +198,7 @@ impl Routing {
             && self.legacy_names.is_empty()
             && self.access_programs_groups.is_empty()
             && self.token_verification_groups.is_empty()
+            && self.group_body_overrides.is_empty()
             && self.keys.is_empty()
             && self.last_operation.is_empty()
     }
@@ -373,6 +379,18 @@ impl Routing {
         if self.token_verification_groups.is_empty() {
             return None;
         }
+        let settings = self.group_setting(token, model, &self.token_verification_groups)?;
+        settings.enabled.then_some(settings.api_key.as_str())
+    }
+
+    // Resolve by the actual binding, including cross-model aliases. Legacy groups
+    // keep their dynamic membership and don't need a materialized assignment.
+    fn group_setting<'a, T>(
+        &self,
+        token: &str,
+        model: &str,
+        settings: &'a BTreeMap<String, T>,
+    ) -> Option<&'a T> {
         let key_id = crate::routing::catalog::key_id(token);
         let legacy;
         let id = match self.keys.get(&key_id) {
@@ -385,8 +403,25 @@ impl Routing {
                 &legacy
             }
         };
-        let settings = self.token_verification_groups.get(id)?;
-        settings.enabled.then_some(settings.api_key.as_str())
+        settings.get(id)
+    }
+
+    pub(crate) fn body_overrides(&self, key: &ApiKey, model: &str) -> Option<&Map<String, Value>> {
+        if self.group_body_overrides.is_empty()
+            || key.preferences.contains_key("__diagnostic_provider")
+        {
+            return None;
+        }
+        self.group_setting(&key.token, model, &self.group_body_overrides)
+    }
+
+    fn public_body(&self, id: &str) -> Value {
+        Value::Object(
+            self.group_body_overrides
+                .get(id)
+                .cloned()
+                .unwrap_or_default(),
+        )
     }
 
     fn public_token_verification(&self, group: &str) -> Value {
@@ -454,6 +489,9 @@ impl Routing {
     }
 
     pub(crate) fn validate(&self, base: &Snapshot, effective: &Snapshot) -> Result<(), Failure> {
+        for body in self.group_body_overrides.values() {
+            crate::providers::overrides::validate_group_body(body).map_err(bad)?;
+        }
         for settings in self.token_verification_groups.values() {
             if (settings.enabled || !settings.api_key.is_empty())
                 && !valid_openai_key(&settings.api_key)
@@ -724,7 +762,7 @@ fn public(base: &Snapshot, snapshot: &Snapshot, controls: &Controls) -> Value {
         let mut value = json!({
             "id":id, "name":group.name, "model":group.model, "channels":group.channels, "disabled":group.disabled,
             "require_access_programs":routing.access_programs_groups.contains(id),
-            "token_verification":routing.public_token_verification(id)
+            "body_overrides":routing.public_body(id), "token_verification":routing.public_token_verification(id)
         });
         // Freezing a group stops it following a Key's live routes. Its ID still
         // records its origin, which need not be the Key currently using it.
@@ -763,7 +801,7 @@ fn public(base: &Snapshot, snapshot: &Snapshot, controls: &Controls) -> Value {
                 "id":group_id, "name":group.name, "model":group.model, "channels":group.channels,
                 "disabled":group.disabled, "legacy_key_id":id, "source_key_id":id,
                 "require_access_programs":routing.access_programs_groups.contains(&group_id),
-                "token_verification":routing.public_token_verification(&group_id)
+                "body_overrides":routing.public_body(&group_id), "token_verification":routing.public_token_verification(&group_id)
             }));
         }
         let imported: BTreeMap<_, _> = owned
@@ -985,6 +1023,7 @@ impl GatewayRuntime {
                 model,
                 enabled,
                 token_verification,
+                body_overrides,
             } => {
                 let exists = if let Some(group) = next.groups.get(&id) {
                     group.model == model
@@ -999,6 +1038,13 @@ impl GatewayRuntime {
                 };
                 if !exists {
                     return Err(bad("Routing group not found"));
+                }
+                if let Some(body) = body_overrides {
+                    if body.is_empty() {
+                        next.group_body_overrides.remove(&id);
+                    } else {
+                        next.group_body_overrides.insert(id.clone(), body);
+                    }
                 }
                 if let Some(update) = token_verification {
                     let mut settings = next
@@ -1037,6 +1083,7 @@ impl GatewayRuntime {
                 }
                 next.access_programs_groups.remove(&id);
                 next.token_verification_groups.remove(&id);
+                next.group_body_overrides.remove(&id);
             }
             Action::CreateKey { name } => {
                 if !valid_label(&name, 100) {
@@ -1268,6 +1315,102 @@ mod tests {
         runtime
             .change_route_groups(&headers, serde_json::from_value(change).unwrap())
             .await
+    }
+
+    #[tokio::test]
+    async fn group_body_tracks_aliases_retries_and_legacy_settings() {
+        use crate::providers::overrides::{apply_overrides, overrides_input};
+        let gateway = fixture().await;
+        let id = legacy_group_id(&key_id("caller-a"), "m");
+        let change = |body: Value| json!({"action":"set_group_access_programs","id":id,"model":"m","enabled":false,"body_overrides":body});
+        let rules = json!({"temperature":0.5,"__remove__":[{"path":"thinking","where":{"type":"disabled"}},{"path":"input","where":{"type":"dummy"}}]});
+        let view = mutate(&gateway, "filter", change(rules.clone()))
+            .await
+            .unwrap();
+        let group = view["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["id"] == id)
+            .unwrap();
+        assert_eq!(group["body_overrides"], rules);
+        assert!(group.get("legacy_key_id").is_some());
+        let live = gateway.snapshot().await.unwrap();
+        assert!(live.providers_by_name["first"].group_body.is_none());
+        let candidates = |snap: &Snapshot, token: &str, model: &str| {
+            crate::routing::planner::matching_providers(
+                snap,
+                snap.caller(token).unwrap(),
+                model,
+                0,
+                None,
+                None,
+                "/v1/chat/completions",
+            )
+            .unwrap()
+        };
+        assert!(candidates(&live, "caller-b", "m")
+            .iter()
+            .all(|p| p.group_body.is_none()));
+        assert!(candidates(&live, "caller-a", "n")
+            .iter()
+            .all(|p| p.group_body.is_none()));
+        let old = candidates(&live, "caller-a", "m");
+        assert_eq!(old.len(), 2);
+        for mut p in old {
+            assert!(overrides_input(&p, "m"));
+            Arc::make_mut(&mut Arc::make_mut(&mut p).preferences).insert(
+                "post_body_parameter_overrides".into(),
+                json!({"temperature":0.2,"m":{"temperature":0.8}}),
+            );
+            let mut x =
+                json!({"thinking":{"type":"disabled"},"input":[{"type":"dummy"},{"type":"real"}]});
+            apply_overrides(x.as_object_mut().unwrap(), &p, "m");
+            assert_eq!(x, json!({"temperature":0.8,"input":[{"type":"real"}]}));
+        }
+        mutate(&gateway,"assign-alias",json!({"action":"assign","id":key_id("caller-b"),"model":"n","group":id,"group_model":"m"})).await.unwrap();
+        mutate(
+            &gateway,
+            "old-client",
+            json!({"action":"set_group_access_programs","id":id,"model":"m","enabled":true}),
+        )
+        .await
+        .unwrap();
+        let live = gateway.snapshot().await.unwrap();
+        let alias = candidates(&live, "caller-b", "n");
+        assert_eq!(alias.len(), 2);
+        assert!(alias
+            .iter()
+            .all(|p| p.group_body.as_deref() == rules.as_object()));
+        let restored: Routing =
+            serde_json::from_value(serde_json::to_value(live.routing.as_ref()).unwrap()).unwrap();
+        assert_eq!(
+            restored.body_overrides(live.caller("caller-b").unwrap(), "n"),
+            rules.as_object()
+        );
+        let mut diag = live.caller("caller-b").unwrap().as_ref().clone();
+        Arc::make_mut(&mut diag.preferences).insert("__diagnostic_provider".into(), json!("first"));
+        assert!(restored.body_overrides(&diag, "n").is_none());
+        assert!(mutate(
+            &gateway,
+            "invalid",
+            change(json!({"__remove__":[{"path":"thinking","wher":{"type":"disabled"}}]}))
+        )
+        .await
+        .is_err());
+        let view = mutate(&gateway, "clear", change(json!({}))).await.unwrap();
+        assert!(view["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|g| g["body_overrides"] == json!({})));
+        assert!(gateway
+            .snapshot()
+            .await
+            .unwrap()
+            .routing
+            .group_body_overrides
+            .is_empty());
     }
 
     #[tokio::test]

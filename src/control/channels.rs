@@ -735,6 +735,7 @@ impl GatewayRuntime {
             models.insert(model.clone(), model.clone());
         }
         let provider = Arc::new(Provider {
+            group_body: None,
             name: input.provider.clone().into(),
             base_url: input.base_url.into(),
             engine: "gpt".into(),
@@ -1075,6 +1076,7 @@ impl GatewayRuntime {
                 return Err(bad("Invalid retained address"));
             }
             let provider = Arc::new(Provider {
+                group_body: None,
                 name: p.provider.clone().into(),
                 base_url: p.base_url.into(),
                 engine: "gpt".into(),

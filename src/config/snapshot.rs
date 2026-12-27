@@ -103,6 +103,8 @@ pub(crate) struct ApiKey {
 
 #[derive(Clone)]
 pub(crate) struct Provider {
+    /// Shared across the candidates of one resolved route, never in the catalog.
+    pub(crate) group_body: Option<Arc<Map<String, Value>>>,
     pub(crate) name: Arc<str>,
     pub(crate) base_url: Arc<str>,
     pub(crate) engine: Arc<str>,
@@ -128,6 +130,7 @@ pub(crate) struct Provider {
 pub(crate) fn runtime_provider(item: RawProvider, cursor: Arc<AtomicUsize>) -> Arc<Provider> {
     let name = item.name.trim().to_owned();
     Arc::new(Provider {
+        group_body: None,
         name: name.clone().into(),
         base_url: item.base_url.trim().to_owned().into(),
         engine: item.engine.unwrap_or_else(|| "gpt".into()).into(),

@@ -73,3 +73,24 @@ execution retains protocol conversion and other endpoint transports.
 admission, moderation, Responses wire parity, commit policy, completion facts,
 idempotency, reload during fallback and live emergency disable using loopback
 fixtures. `scripts/verify-http.py` also runs the existing endpoint regressions.
+
+### Group request body rules
+
+A route group's public `body_overrides` is a single object, scoped to its ID.
+Submit it on `set_group_access_programs` with the existing revision, operation ID,
+group ID, model and enabled flag. Omitting this field preserves it. Sending `{}`
+clears it. Do not put credentials in this public configuration.
+
+The gateway resolves aliases and live default groups per caller, projects rules
+onto the request's candidates and applies them to each converted JSON body.
+Group merges and removals run first. Channel-wide settings, channel model
+overrides and wire requirements follow. Selecting a diagnostic provider bypasses
+the group. Rules do not modify shared providers or freeze group membership.
+
+Use `{"__remove__":[{"path":"thinking","where":{"type":"disabled"}}]}`
+to remove a matching object. Use `{"__remove__":[{"path":"temperature","where":0}]}`
+to remove numeric zero, including 0.0. The string "0" is distinct. Paths are
+dot-separated. A bare path removes a field unconditionally. Conditions on
+arrays filter matching elements. Use `drop_empty` to remove an emptied array.
+Routing and transport fields (`model`, `stream`, `service_tier` and
+`translation_options`) remain under their dedicated controls.

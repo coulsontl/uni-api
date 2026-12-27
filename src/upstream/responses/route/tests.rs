@@ -38,6 +38,7 @@ use std::sync::Arc;
 
 fn provider() -> Provider {
     Provider {
+        group_body: None,
         engine_mode: "explicit".into(),
         name: Arc::from("fugue-codex"),
         base_url: Arc::from("https://example.com/v1/responses"),

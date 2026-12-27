@@ -880,6 +880,12 @@ pub(crate) fn matching_providers(
                 request_type,
             )
     });
+    if let Some(rules) = snapshot.routing.body_overrides(api_key, request_model) {
+        let rules = Arc::new(rules.clone());
+        for provider in &mut matches {
+            Arc::make_mut(provider).group_body = Some(rules.clone());
+        }
+    }
     Ok(matches)
 }
 
