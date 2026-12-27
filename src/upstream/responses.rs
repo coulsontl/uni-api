@@ -606,6 +606,11 @@ async fn serve_native_nonstream(
                 if let Some(usage) = usage {
                     outcome["usage"] = usage;
                 }
+                if outcome["returned_tool_call"].is_null() {
+                    outcome["returned_tool_call"] = json!(payload
+                        .as_ref()
+                        .and_then(crate::protocols::responses::events::returned_tool));
+                }
                 route.complete_native(&outcome).await;
                 if payload.as_ref().is_some_and(|p| p["status"] == "completed") {
                     route.verify_input_tokens(&mut plan, &outcome);
@@ -2784,6 +2789,7 @@ async fn finish_terminal(
         outcome["detail"] = Value::String(detail);
         outcome["event_type"] = Value::String(event_type);
     }
+    outcome["returned_tool_call"] = json!(stats.gaps.returned_tool());
     let _ = coordinator.complete(state, &outcome).await;
     if downstream_open {
         if let Coordinator::Native { route } = coordinator {

@@ -1039,6 +1039,7 @@ impl ResponsesRoute {
                 .input
                 .filter(|n| *n > 0)
         else {
+            crate::observability::token_verification::Skip::MissingUsage.record();
             return;
         };
         let (Some(writer), Some(attempt)) =
@@ -1048,6 +1049,11 @@ impl ResponsesRoute {
         };
         if attempt.attempt_id != plan.attempt_id {
             return;
+        }
+        if plan.body.len() == 0
+            || plan.body.len() > crate::observability::token_verification::MAX_BODY_BYTES
+        {
+            return crate::observability::token_verification::Skip::Oversize.record();
         }
         let fact = crate::observability::token_verification::fact(
             &MetricKey::new(
@@ -1067,6 +1073,7 @@ impl ResponsesRoute {
             std::mem::take(&mut plan.body),
             fact,
             reported,
+            outcome["returned_tool_call"].as_bool(),
         );
     }
 
@@ -1233,6 +1240,7 @@ impl ResponsesRoute {
             "attempt_status_code": status,
             "attempt_status_class": status_class(status),
             "semantic_status_code": outcome.get("status_code").and_then(Value::as_u64),
+            "semantic_health":crate::routing::health::semantic_evidence(&outcome["payload"],outcome_status(outcome,status),detail),
             "attempt_success": success,
             "attempt_outcome": attempt_outcome,
             "failure_reason": if success { None } else { metric_failure_reason(attempt_outcome, outcome) },

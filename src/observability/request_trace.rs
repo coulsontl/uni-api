@@ -48,6 +48,7 @@ pub(crate) fn record_log(log: &Value) {
         "attempt_status_code",
         "routing_status_code",
         "semantic_status_code",
+        "semantic_health",
         "upstream_400_retry_limit",
         "upstream_400_retry_used",
         "skip_reason",

@@ -19,6 +19,7 @@ pub(crate) struct StreamGaps(Arc<Mutex<Clock>>);
 #[derive(Debug, Default)]
 struct Clock {
     tracker: Tracker,
+    returned_tool: Option<bool>,
     started: bool,
     pending: Option<Instant>,
     transport: Duration,
@@ -61,10 +62,14 @@ impl StreamGaps {
     pub(crate) fn configure(&self, policy: Policy) {
         self.0.lock().unwrap().tracker = Tracker::new(policy);
     }
+    pub(crate) fn returned_tool(&self) -> Option<bool> {
+        self.0.lock().unwrap().returned_tool
+    }
     pub(crate) fn observe_response(&self, kind: &str, payload: &serde_json::Value) {
         if matches!(
             kind,
-            "response.created"
+            "response.output_item.done"
+                | "response.created"
                 | "response.in_progress"
                 | "response.completed"
                 | "response.done"
@@ -74,7 +79,20 @@ impl StreamGaps {
                 | "response.error"
                 | "error"
         ) {
-            self.0.lock().unwrap().tracker.observe(kind, payload);
+            use crate::protocols::responses::events::{complete_tool_item, returned_tool};
+            let mut clock = self.0.lock().unwrap();
+            if kind == "response.output_item.done" {
+                if complete_tool_item(&payload["item"]) {
+                    clock.returned_tool = Some(true);
+                }
+                return;
+            }
+            if matches!(kind, "response.completed" | "response.done")
+                && clock.returned_tool != Some(true)
+            {
+                clock.returned_tool = returned_tool(&payload["response"]);
+            }
+            clock.tracker.observe(kind, payload);
         }
     }
     pub(crate) fn labels(&self) -> (Option<Receipt>, bool) {
@@ -146,6 +164,28 @@ impl StreamGaps {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tool_detection_is_per_attempt_and_handles_repeated_terminal_items() {
+        use serde_json::json;
+        let a = StreamGaps::default();
+        let b = StreamGaps::default();
+        let item = json!({"type":"custom_tool_call","call_id":"c","name":"exec","input":"ok"});
+        a.observe_response("response.output_item.added", &json!({"item":item}));
+        assert_eq!(a.returned_tool(), None);
+        a.observe_response("response.output_item.done", &json!({"item":item}));
+        a.observe_response("response.completed", &json!({"response":{"output":[]}}));
+        assert_eq!(a.returned_tool(), Some(true));
+        b.observe_response(
+            "response.completed",
+            &json!({"response":{"output":[{"type":"message"}]}}),
+        );
+        assert_eq!(b.returned_tool(), Some(false));
+        let only_terminal = StreamGaps::default();
+        only_terminal
+            .observe_response("response.completed", &json!({"response":{"output":[item]}}));
+        assert_eq!(only_terminal.returned_tool(), Some(true));
+    }
+
     #[test]
     fn heartbeat_resets_transport_only_and_timeout_includes_tail() {
         let gaps = StreamGaps::default();

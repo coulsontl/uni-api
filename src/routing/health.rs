@@ -82,6 +82,60 @@ pub(crate) fn semantic_fault(reason: &str) -> Option<Fault> {
         .map(|(fault, _)| *fault)
 }
 
+const REQUEST_ERRORS: &[&str] = &[
+    "invalid_request_error",
+    "invalid_argument",
+    "invalid_type",
+    "unsupported_parameter",
+    "invalid_parameter",
+    "context_length_exceeded",
+    "string_above_max_length",
+    "content_policy_violation",
+    "content_filter",
+    "prohibited_content",
+    "safety",
+    "blocklist",
+    "previous_response_not_found",
+    "response_not_found",
+    "item_not_found",
+    "file_not_found",
+    "invalid_encrypted_content",
+    "invalid_prompt",
+    "permission_denied_for_prompt",
+    "unsupported_audio",
+    "unsupported_input_audio",
+    "unsupported_modality",
+];
+
+// A Responses error embedded in a successful transport may carry an
+// intermediary's generic 401 alongside a specific request-scoped code.
+// A real HTTP 401 and an explicit credential rejection stay protected.
+fn semantic_request_conflict(status: u16, error: &Value) -> bool {
+    status == 401
+        && error["code"].as_str().is_some_and(|code| {
+            REQUEST_ERRORS
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(code.trim()))
+        })
+        && classify_error("", 500, "", false, error) == Fault::Request
+}
+
+pub(crate) fn semantic_evidence(
+    payload: &Value,
+    status: u16,
+    detail: &str,
+) -> Option<&'static str> {
+    if payload.is_null() {
+        return None;
+    }
+    let error = error_object(payload);
+    Some(if semantic_request_conflict(status, error) {
+        "request_code_over_401"
+    } else {
+        classify_error("", status, detail, false, error).label()
+    })
+}
+
 pub(crate) fn semantic_reason(
     payload: &Value,
     status: u16,
@@ -90,6 +144,9 @@ pub(crate) fn semantic_reason(
 ) -> &'static str {
     if status == 400 || payload.is_null() {
         return default;
+    }
+    if semantic_request_conflict(status, error_object(payload)) {
+        return "semantic_request_rejected";
     }
     let class = classify_error("", status, message, false, error_object(payload));
     if class == classify("", status, message, false, "") {
@@ -203,30 +260,7 @@ fn classify_error(
     }
     if matches!(status, 409 | 422)
         || is_missing_persisted_item_error(detail)
-        || has(&[
-            "invalid_request_error",
-            "invalid_argument",
-            "invalid_type",
-            "unsupported_parameter",
-            "invalid_parameter",
-            "context_length_exceeded",
-            "string_above_max_length",
-            "content_policy_violation",
-            "content_filter",
-            "prohibited_content",
-            "safety",
-            "blocklist",
-            "previous_response_not_found",
-            "response_not_found",
-            "item_not_found",
-            "file_not_found",
-            "invalid_encrypted_content",
-            "invalid_prompt",
-            "permission_denied_for_prompt",
-            "unsupported_audio",
-            "unsupported_input_audio",
-            "unsupported_modality",
-        ])
+        || has(REQUEST_ERRORS)
         || is_model_size_rejection(message)
         || [
             "request blocked by content policy",
@@ -293,6 +327,36 @@ mod tests {
                 classify("/v1/responses", status, "denied", false, reason),
                 expected,
                 "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_stream_auth_is_isolated_only_with_specific_request_evidence() {
+        for (code, kind, expected) in [
+            (
+                "invalid_encrypted_content",
+                "invalid_request_error",
+                Fault::Request,
+            ),
+            ("context_length_exceeded", "", Fault::Request),
+            (
+                "invalid_encrypted_content",
+                "authentication_error",
+                Fault::Key,
+            ),
+            ("invalid_api_key", "invalid_request_error", Fault::Key),
+            ("unknown", "", Fault::Key),
+        ] {
+            let payload = json!({"response":{"error":{"status_code":401,"code":code,"type":kind}}});
+            let reason = semantic_reason(&payload, 401, "denied", "upstream_response_failed");
+            assert_eq!(
+                classify("/v1/responses", 401, "denied", false, reason),
+                expected
+            );
+            assert_eq!(
+                classify("/v1/responses", 401, &payload.to_string(), false, ""),
+                Fault::Key
             );
         }
     }

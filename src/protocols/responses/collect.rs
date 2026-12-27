@@ -111,6 +111,7 @@ impl Collector {
         }
         Ok(Some(Collected {
             outcome: json!({
+                "returned_tool_call":self.stats.gaps.returned_tool().or_else(|| super::events::returned_tool(&payload)),
                 "kind":kind, "status_code":200, "upstream_status_code":200,
                 "upstream_stream":true, "downstream_stream":false, "usage":payload.get("usage"),
                 "first_output_ms":self.stats.first_output_ms, "first_text_ms":self.stats.first_text_ms,

@@ -1426,6 +1426,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
             let writer = state.persistence.fact_writer()?;
             let body = ready.wire_body.clone()?;
             if body.len() > crate::observability::token_verification::MAX_BODY_BYTES {
+                crate::observability::token_verification::Skip::Oversize.record();
                 return None;
             }
             Some((
@@ -1487,10 +1488,14 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                     upstream_url,
                 } = success;
                 let mut response = response;
-                let buffered_completed = response
-                    .extensions_mut()
-                    .remove::<CompletedResponsesJson>()
-                    .is_some()
+                let completed_json = response.extensions_mut().remove::<CompletedResponsesJson>();
+                let buffered_tools = completed_json.as_ref().and_then(|c| c.0).or_else(|| {
+                    collected_outcome
+                        .as_ref()?
+                        .get("returned_tool_call")?
+                        .as_bool()
+                });
+                let buffered_completed = completed_json.is_some()
                     || collected_outcome
                         .as_ref()
                         .is_some_and(|v| v["kind"] == "completed");
@@ -1628,9 +1633,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                         let _ = completion_tx.send(Some(outcome.success));
                         let mut request_stat = request_stat;
                         if outcome.success && outcome.response_completed == Some(true) {
-                            if let (Some((writer, key, body, metric, attempt)), Some(reported)) =
-                                (token_check, outcome.fact_usage.input)
-                            {
+                            if let Some((writer, key, body, metric, attempt)) = token_check {
                                 let fact = crate::observability::token_verification::fact(
                                     &metric,
                                     &outcome_api_key,
@@ -1638,7 +1641,12 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                                     &attempt,
                                 );
                                 crate::observability::token_verification::submit(
-                                    writer, &key, body, fact, reported,
+                                    writer,
+                                    &key,
+                                    body,
+                                    fact,
+                                    outcome.fact_usage.input.unwrap_or_default(),
+                                    stream_gaps.returned_tool(),
                                 );
                             }
                         }
@@ -1859,9 +1867,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                         .await;
                 }
                 if status.is_success() && buffered_completed {
-                    if let (Some((writer, key, body, metric, attempt)), Some(reported)) =
-                        (token_check, request_stat.fact_usage.input)
-                    {
+                    if let Some((writer, key, body, metric, attempt)) = token_check {
                         let fact = crate::observability::token_verification::fact(
                             &metric,
                             &api_key,
@@ -1869,7 +1875,12 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                             &attempt,
                         );
                         crate::observability::token_verification::submit(
-                            writer, &key, body, fact, reported,
+                            writer,
+                            &key,
+                            body,
+                            fact,
+                            request_stat.fact_usage.input.unwrap_or_default(),
+                            buffered_tools,
                         );
                     }
                 }
@@ -2435,7 +2446,7 @@ struct ReadyUpstreamAttempt {
 }
 
 #[derive(Clone)]
-struct CompletedResponsesJson;
+struct CompletedResponsesJson(Option<bool>);
 
 async fn prepare_upstream_attempt(
     state: &AppState,
@@ -3492,6 +3503,10 @@ async fn dispatch_upstream_attempt(
             && parsed
                 .as_ref()
                 .is_some_and(|p| p["status"] == "completed" && !upstream_error::is_error(p));
+        let completed_tools = parsed
+            .as_ref()
+            .filter(|_| completed_responses_json)
+            .and_then(crate::protocols::responses::events::returned_tool);
         let mut output = if required_tool.is_some() && prepared.downstream_stream {
             let mut stream = synthetic_chat_stream(parsed.expect("validated Chat response"));
             let content_type = stream.headers().get(CONTENT_TYPE).cloned();
@@ -3507,7 +3522,9 @@ async fn dispatch_upstream_attempt(
         };
         *output.status_mut() = status;
         if completed_responses_json {
-            output.extensions_mut().insert(CompletedResponsesJson);
+            output
+                .extensions_mut()
+                .insert(CompletedResponsesJson(completed_tools));
         }
         output
             .headers_mut()

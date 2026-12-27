@@ -11,24 +11,88 @@ pub(crate) const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 static SLOTS: Semaphore = Semaphore::const_new(8);
 static CLIENT: OnceLock<Option<Client>> = OnceLock::new();
 
+// Fixed labels, no request data. Emit cumulative counts at powers of two
+// so an official outage cannot flood the log or delay the serving path.
+#[derive(Clone, Copy)]
+pub(crate) enum Skip {
+    Oversize,
+    MissingUsage,
+    Busy,
+    Projection,
+    Client,
+    Official,
+    Timeout,
+}
+impl Skip {
+    pub(crate) fn record(self) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let (counter, label) = match self {
+            Skip::Oversize => {
+                static N: AtomicU64 = AtomicU64::new(0);
+                (&N, "oversize")
+            }
+            Skip::MissingUsage => {
+                static N: AtomicU64 = AtomicU64::new(0);
+                (&N, "missingusage")
+            }
+            Skip::Busy => {
+                static N: AtomicU64 = AtomicU64::new(0);
+                (&N, "busy")
+            }
+            Skip::Projection => {
+                static N: AtomicU64 = AtomicU64::new(0);
+                (&N, "projection")
+            }
+            Skip::Client => {
+                static N: AtomicU64 = AtomicU64::new(0);
+                (&N, "client")
+            }
+            Skip::Official => {
+                static N: AtomicU64 = AtomicU64::new(0);
+                (&N, "official")
+            }
+            Skip::Timeout => {
+                static N: AtomicU64 = AtomicU64::new(0);
+                (&N, "timeout")
+            }
+        };
+        let total = counter.fetch_add(1, Ordering::Relaxed) + 1;
+        if total.is_power_of_two() {
+            eprintln!("token_verification_skipped reason={label} total={total}");
+        }
+    }
+}
+
 pub(crate) fn submit(
     writer: FactWriter,
     key: &str,
     body: impl Into<ReplayBody>,
     mut fact: Value,
     reported: i64,
+    returned_tool_call: Option<bool>,
 ) {
     let body = body.into();
-    if body.len() > MAX_BODY_BYTES || reported <= 0 {
+    if body.len() > MAX_BODY_BYTES {
+        return Skip::Oversize.record();
+    }
+    if reported <= 0 {
+        Skip::MissingUsage.record();
         return;
     }
     let Ok(slot) = SLOTS.try_acquire() else {
+        Skip::Busy.record();
         return;
     };
     let key = key.to_owned();
     tokio::spawn(async move {
         let _slot = slot;
-        let Some(payload) = body.map_metadata(|bytes| count_payload(bytes)) else {
+        let mut detail = serde_json::json!({});
+        let Some(payload) = body.map_metadata(|bytes| {
+            let payload = count_payload(bytes)?;
+            detail = verification_detail(&payload, returned_tool_call);
+            Some(payload)
+        }) else {
+            Skip::Projection.record();
             return;
         };
         let Some(client) = CLIENT.get_or_init(|| {
@@ -41,23 +105,68 @@ pub(crate) fn submit(
                 .build()
                 .ok()
         }) else {
+            Skip::Client.record();
             return;
         };
-        let Some(official) = count(client, &key, &payload).await else {
-            return;
+        let official = match count(client, &key, &payload).await {
+            Ok(n) => n,
+            Err(skip) => return skip.record(),
         };
         let abnormal =
             reported - official >= 128 && i128::from(reported) * 5 >= i128::from(official) * 6;
         fact["outcome"] = if abnormal { "abnormal" } else { "normal" }.into();
-        fact["trace_detail"] = serde_json::json!({
-            "reported_input_tokens": reported,
-            "official_input_tokens": official
-        });
+        // Schema 1 outcome remains the original inflation flag. Analytics
+        // scores shrinkage from the counts, including pre-upgrade events.
+        detail["reported_input_tokens"] = reported.into();
+        detail["official_input_tokens"] = official.into();
+        fact["trace_detail"] = detail;
         writer.enqueue(fact);
     });
 }
 
-async fn count(client: &Client, key: &str, payload: &ReplayBody) -> Option<i64> {
+fn verification_detail(payload: &Value, returned: Option<bool>) -> Value {
+    let mut additional = false;
+    let mut compact = false;
+    let mut history = false;
+    for item in payload["input"].as_array().into_iter().flatten() {
+        match item["type"].as_str() {
+            Some("additional_tools") => {
+                additional |= item["tools"].as_array().is_some_and(|v| !v.is_empty())
+            }
+            Some("compaction" | "compaction_summary") => compact = true,
+            Some(
+                "function_call"
+                | "custom_tool_call"
+                | "function_call_output"
+                | "custom_tool_call_output",
+            ) => history = true,
+            _ => {}
+        }
+    }
+    let choice = &payload["tool_choice"];
+    let mode = match choice.as_str() {
+        Some("auto") => "auto",
+        Some("required") => "required",
+        Some("none") => "none",
+        _ if choice["type"] == "allowed_tools" => "allowed",
+        _ if choice["type"] == "function" || choice["type"] == "custom" => "named",
+        _ => "unknown",
+    };
+    serde_json::json!({
+        "has_tools":payload["tools"].as_array().is_some_and(|v| !v.is_empty()),
+        "has_additional_tools":additional,"has_compaction_history":compact,
+        "has_tool_history":history,"tool_choice_mode":mode,"returned_tool_call":returned
+    })
+}
+
+async fn count(client: &Client, key: &str, payload: &ReplayBody) -> Result<i64, Skip> {
+    let failure = |e: reqwest::Error| {
+        if e.is_timeout() {
+            Skip::Timeout
+        } else {
+            Skip::Official
+        }
+    };
     let mut response = payload
         .request(
             client
@@ -67,21 +176,22 @@ async fn count(client: &Client, key: &str, payload: &ReplayBody) -> Option<i64> 
         )
         .send()
         .await
-        .ok()?
+        .map_err(failure)?
         .error_for_status()
-        .ok()?;
+        .map_err(failure)?;
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
+    while let Some(chunk) = response.chunk().await.map_err(failure)? {
         if bytes.len() + chunk.len() > 4096 {
-            return None;
+            return Err(Skip::Official);
         }
         bytes.extend_from_slice(&chunk);
     }
-    let count: Value = serde_json::from_slice(&bytes).ok()?;
+    let count: Value = serde_json::from_slice(&bytes).map_err(|_| Skip::Official)?;
     (count["object"] == "response.input_tokens")
         .then(|| count["input_tokens"].as_i64())
         .flatten()
         .filter(|n| *n > 0)
+        .ok_or(Skip::Official)
 }
 
 fn count_payload(body: impl AsRef<[u8]>) -> Option<Value> {
@@ -149,6 +259,22 @@ pub(crate) fn fact(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn verification_labels_are_bounded_and_never_copy_values() {
+        let input = json!({"tools":[{"name":"private"}],"tool_choice":{"type":"custom","name":"private"},
+            "input":[{"type":"additional_tools","tools":[{"name":"private"}]},
+            {"type":"compaction","encrypted_content":"private"},{"type":"function_call_output","output":"private"}]});
+        assert_eq!(
+            verification_detail(&input, Some(true)),
+            json!({"has_tools":true,
+            "has_additional_tools":true,"has_compaction_history":true,"has_tool_history":true,
+            "tool_choice_mode":"named","returned_tool_call":true})
+        );
+        let absent = verification_detail(&json!({"tool_choice":"private"}), None);
+        assert_eq!(absent["tool_choice_mode"], "unknown");
+        assert!(absent["returned_tool_call"].is_null());
+    }
 
     #[test]
     fn count_uses_only_self_contained_input_and_the_sent_model() {

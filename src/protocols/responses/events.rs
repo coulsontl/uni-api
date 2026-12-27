@@ -456,6 +456,20 @@ pub(crate) fn nonstream_output_failure(
     ))
 }
 
+pub(crate) fn complete_tool_item(item: &Value) -> bool {
+    matches!(
+        item["type"].as_str(),
+        Some("function_call" | "custom_tool_call")
+    ) && matches!(item["status"].as_str(), None | Some("completed"))
+        && final_item_has_output(item)
+}
+
+pub(crate) fn returned_tool(response: &Value) -> Option<bool> {
+    response["output"]
+        .as_array()
+        .map(|items| items.iter().any(complete_tool_item))
+}
+
 fn final_item_has_output(item: &Value) -> bool {
     let kind = item["type"].as_str();
     // Structured terminal tool errors (including moderation) are not empty.

@@ -69,6 +69,17 @@ with gateway('request-local', configure=config(), provider_preferences=prefs) as
     check('1', headers=OTHER)
 assert not traces('cooldown_started')
 
+# A conflicting SSE status cannot poison the next user's Chat or Responses.
+with gateway('semantic-conflict', configure=config(), provider_preferences=prefs) as (call, peer):
+    peer.respond = first((200, event('response.failed', response={'status': 'failed', 'error': {
+        'code': 'invalid_encrypted_content', 'message': 'denied', 'status_code': 401}}), 'text/event-stream'))
+    check('1B', stream=True)
+    peer.respond = None
+    check('1', headers=OTHER)
+    check('1', CHAT, headers=OTHER)
+assert not traces('cooldown_started')
+assert any(t.get('semantic_health') == 'request_code_over_401' for t in traces('upstream_attempt'))
+
 with gateway('endpoint-only', configure=config(), provider_preferences=prefs) as (call, peer):
     peer.respond = first(error(403, 'permission_error',
                                'This group does not allow /v1/messages dispatch. (request id: fixture)'))
