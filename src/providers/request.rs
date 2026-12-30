@@ -475,6 +475,14 @@ pub(crate) fn build_attempt(
     let estimated_video_tokens = (path == "/v1/video/tasks")
         .then(|| estimate_video_tokens(&payload))
         .flatten();
+    let convert_claude = |payload: &Value, model: &str| {
+        let omit_disabled = provider
+            .preferences
+            .get(super::anthropic::OMIT_OPUS_56_INFERRED_DISABLED)
+            .and_then(Value::as_bool)
+            == Some(true);
+        chat_to_claude(payload, model, omit_disabled)
+    };
     let (url, adapter, upstream_stream) = match engine.as_str() {
         _ if native_gemini => {
             let url = if matches!(engine.as_str(), "vertex" | "vertex-gemini") {
@@ -563,7 +571,7 @@ pub(crate) fn build_attempt(
             )
         }
         "vertex-claude" if wire_path == "/v1/chat/completions" => {
-            payload = chat_to_claude(&payload, original_model)?;
+            payload = convert_claude(&payload, original_model)?;
             (
                 vertex_claude_url(provider, original_model)?,
                 ResponseAdapter::ClaudeToChat,
@@ -574,7 +582,7 @@ pub(crate) fn build_attempt(
             let mut target = serde_json::Map::from_iter([("model".into(), json!(original_model))]);
             apply_overrides(&mut target, provider, request_model);
             let target_model = target.get("model").and_then(Value::as_str).unwrap_or("");
-            payload = chat_to_claude(&payload, target_model)?;
+            payload = convert_claude(&payload, target_model)?;
             (
                 messages_url(provider.base_url.as_ref())?,
                 ResponseAdapter::ClaudeToChat,
@@ -582,7 +590,7 @@ pub(crate) fn build_attempt(
             )
         }
         "aws" if wire_path == "/v1/chat/completions" => {
-            payload = chat_to_claude(&payload, original_model)?;
+            payload = convert_claude(&payload, original_model)?;
             if let Some(root) = payload.as_object_mut() {
                 root.remove("model");
                 root.remove("stream");

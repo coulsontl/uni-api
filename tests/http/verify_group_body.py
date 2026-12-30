@@ -14,7 +14,7 @@ from verify_dispatch_timing import free_port
 
 
 def main(binary):
-    sonnet, haiku = 'claude-sonnet-5-6', 'claude-haiku-5-5'
+    sonnet, haiku, opus = 'claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-opus-5-6'
     peer = ThreadingHTTPServer(('127.0.0.1', 0), Upstream)
     peer.hits = []
     threading.Thread(target=peer.serve_forever, daemon=True).start()
@@ -22,8 +22,9 @@ def main(binary):
         root = Path(tmp)
         cfg = {'providers': [{'provider': 'shared', 'engine': 'claude',
                 'base_url': f'http://127.0.0.1:{peer.server_port}/v1/messages',
-                'api': 'test', 'model': [sonnet, haiku, 'alias'],
-                'preferences': {'post_body_parameter_overrides': {sonnet: {'max_tokens': 256}}}}],
+                'api': 'test', 'model': [sonnet, haiku, opus, 'alias'],
+                'preferences': {'omit_opus_56_inferred_disabled_thinking': True,
+                                'post_body_parameter_overrides': {sonnet: {'max_tokens': 256}}}}],
                'api_keys': [{'api': 'admin-fixture', 'role': 'admin', 'model': ['all']}] +
                [{'api': k, 'model': ['shared/*']} for k in ('client-one', 'client-two')]}
         (root/'cfg').write_text(json.dumps(cfg))
@@ -59,7 +60,10 @@ def main(binary):
             path = '/v1/route-groups'
             view = call(path)
             user = view['keys'][1]
-            for model, field, condition in [(sonnet, 'thinking', {'type': 'disabled'}), (haiku, 'temperature', 0)]:
+            for model, field, condition in [
+                (sonnet, 'thinking', {'type': 'disabled'}), (haiku, 'temperature', 0),
+                (opus, 'thinking', {'type': 'disabled'}),
+            ]:
                 view = call(path, {'revision': view['revision'], 'operation_id': model,
                                   'action': 'set_group_access_programs', 'enabled': False,
                                   'id': user['models'][model], 'model': model,
@@ -77,6 +81,9 @@ def main(binary):
 
             off = {'type': 'disabled'}
             for endpoint in ['/v1/messages', '/v1/chat/completions']:
+                assert 'thinking' not in wire(opus, endpoint=endpoint, thinking=off)
+                assert wire(opus, 'client-two', endpoint, thinking=off)['thinking'] == off
+                assert wire(opus, endpoint=endpoint, thinking={'type': 'adaptive'})['thinking']['type'] == 'adaptive'
                 item = wire(sonnet, endpoint=endpoint, thinking=off, temperature=0)
                 assert 'thinking' not in item and item['temperature'] == 0 and item['max_tokens'] == 256
                 for number in [0, 0.0]:

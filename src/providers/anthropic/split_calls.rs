@@ -229,7 +229,7 @@ mod tests {
         assert!(repair(&mut body).is_empty());
         assert_eq!(body, before);
         let chat = crate::protocols::conversion::responses_to_chat_request(&body, "model").unwrap();
-        let mut wire = super::super::chat_to_claude(&chat, "model").unwrap();
+        let mut wire = super::super::chat_to_claude(&chat, "model", false).unwrap();
         mark_failures(&mut wire, &failed);
         assert_eq!(
             wire["messages"][0]["content"][0]["input"],

@@ -74,6 +74,22 @@ admission, moderation, Responses wire parity, commit policy, completion facts,
 idempotency, reload during fallback and live emergency disable using loopback
 fixtures. `scripts/verify-http.py` also runs the existing endpoint regressions.
 
+### Chat conversion and model compatibility
+
+For Gemini, the leading sequence of system and text-only developer messages
+becomes ordered parts of `systemInstruction`. A developer message after a
+conversation turn stays in that turn's context. `max_completion_tokens` takes
+precedence over `max_tokens` for `generationConfig.maxOutputTokens`. Missing
+or null limits fall back to the older field, then to the upstream default.
+
+For Messages channels that reject disabled thinking on `claude-opus-5-6`,
+set `preferences.omit_opus_56_inferred_disabled_thinking` to `true`.
+The default is `false`. This affects only the resolved Opus 5.6 model during
+conversion from Chat or Responses. Omitting inferred disabled thinking lets
+the model choose its default and may change token usage. Explicit thinking
+survives this setting. A group rule can separately remove explicit fields
+including those on native Messages requests.
+
 ### Group request body rules
 
 A route group's public `body_overrides` is a single object, scoped to its ID.

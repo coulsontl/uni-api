@@ -81,6 +81,9 @@ pub(crate) fn chat_to_gemini(
         .map(Vec::as_slice)
         .unwrap_or_default();
     let append_continuation = allow_continuation && should_append_gemini_continuation(messages);
+    // Only leading developer instructions have the same scope as a Gemini
+    // system instruction. Keep later turns and tool annotations in place.
+    let mut instruction_prefix = true;
     for (message_index, message) in messages.iter().enumerate() {
         let role = message
             .get("role")
@@ -88,6 +91,7 @@ pub(crate) fn chat_to_gemini(
             .unwrap_or("user");
         let field = format!("messages[{message_index}]");
         if role == "tool" {
+            instruction_prefix = false;
             if let Some(content) = batch.result(message, &format!("{field}.tool_call_id"))? {
                 contents.push(content);
             }
@@ -109,9 +113,15 @@ pub(crate) fn chat_to_gemini(
         }
         let mut parts = gemini_message_parts(message)
             .map_err(|message| format!("gemini_part: {field}.content: {message}"))?;
-        if role == "system" {
+        if role == "system"
+            || (instruction_prefix
+                && role == "developer"
+                && message.get("tool_calls").is_none_or(Value::is_null)
+                && parts.iter().all(|part| part["text"].is_string()))
+        {
             system_parts.extend(parts);
         } else {
+            instruction_prefix = false;
             if let Some(tools) = message.get("tool_calls").filter(|v| !v.is_null()) {
                 let tools = tools.as_array().ok_or_else(|| {
                     super::gemini_tools::error(
@@ -161,7 +171,11 @@ pub(crate) fn chat_to_gemini(
     }
     // Use the provider/model default unless the caller specified a budget.
     // Responses' max_output_tokens is already mapped to max_tokens.
-    if let Some(value) = root.get("max_tokens").filter(|value| !value.is_null()) {
+    if let Some(value) = root
+        .get("max_completion_tokens")
+        .filter(|value| !value.is_null())
+        .or_else(|| root.get("max_tokens").filter(|value| !value.is_null()))
+    {
         generation.insert("maxOutputTokens".into(), value.clone());
     }
     let mut output = json!({
@@ -1337,6 +1351,64 @@ mod gemini_model_turn_tests {
 
     fn assistant_text(text: &str) -> Value {
         json!({"role":"assistant","content":text})
+    }
+
+    #[test]
+    fn gemini_prefers_chat_completion_limit_and_keeps_legacy_fallback() {
+        for (fields, expected) in [
+            (json!({"max_completion_tokens":128000}), Some(json!(128000))),
+            (
+                json!({"max_completion_tokens":99,"max_tokens":42}),
+                Some(json!(99)),
+            ),
+            (
+                json!({"max_completion_tokens":null,"max_tokens":42}),
+                Some(json!(42)),
+            ),
+            (json!({"max_tokens":77}), Some(json!(77))),
+            (json!({"max_completion_tokens":0}), Some(json!(0))),
+            (
+                json!({"max_completion_tokens":"invalid","max_tokens":42}),
+                Some(json!("invalid")),
+            ),
+            (json!({"max_completion_tokens":null}), None),
+            (json!({}), None),
+        ] {
+            let wire = chat_to_gemini(&fields, "gemini-4-neon", false).unwrap();
+            assert_eq!(
+                wire.pointer("/generationConfig/maxOutputTokens"),
+                expected.as_ref()
+            );
+            assert!(wire.get("max_tokens").is_none());
+            assert!(wire.get("max_completion_tokens").is_none());
+        }
+    }
+
+    #[test]
+    fn gemini_preserves_instruction_order_without_hoisting_later_turns() {
+        let input = json!({"messages":[
+            {"role":"system","content":"first"},
+            {"role":"developer","content":[{"type":"text","text":"second"},{"type":"text","text":"third"}]},
+            {"role":"developer","content":"fourth"},
+            {"role":"user","content":"question"},
+            {"role":"developer","content":"later"},
+            {"role":"user","content":"next"}
+        ]});
+        let wire = chat_to_gemini(&input, "gemini-4-neon", false).unwrap();
+        assert_eq!(
+            wire["systemInstruction"]["parts"],
+            json!([
+                {"text":"first"},{"text":"second"},{"text":"third"},{"text":"fourth"}
+            ])
+        );
+        assert_eq!(
+            wire["contents"],
+            json!([
+                {"role":"user","parts":[{"text":"question"}]},
+                {"role":"user","parts":[{"text":"later"}]},
+                {"role":"user","parts":[{"text":"next"}]}
+            ])
+        );
     }
 
     #[test]

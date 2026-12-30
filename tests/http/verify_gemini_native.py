@@ -317,6 +317,19 @@ def verify(binary):
                         if call('/healthz')[0]==200: break
                     except OSError: pass
                     time.sleep(.05)
+                instruction = '开发指令' * 4344
+                for stream in (False, True):
+                    upstream.hits.clear()
+                    status, _, raw = call('/v1/chat/completions', {
+                        'model': 'gemini', 'stream': stream, 'max_completion_tokens': 128000,
+                        'messages': [{'role': 'developer', 'content': instruction},
+                                     {'role': 'user', 'content': 'question'}],
+                    }, 'bearer')
+                    assert status == 200 and len(upstream.hits) == 1, (status, raw)
+                    _, wire, _ = upstream.hits[0]
+                    assert wire['generationConfig']['maxOutputTokens'] == 128000
+                    assert wire['systemInstruction']['parts'] == [{'text': instruction}]
+                    assert wire['contents'] == [{'role': 'user', 'parts': [{'text': 'question'}]}]
                 body={'contents':[{'role':'user','parts':[{'text':'hello'}]}]}
                 client_ids = {'session_id': 'session', 'thread_id': 'thread',
                               'x-codex-installation-id': 'install', 'x-codex-window-id': 'window'}

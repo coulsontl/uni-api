@@ -507,7 +507,7 @@ fn gemini_and_claude_payloads_preserve_system_and_tools() {
         gemini["tools"][0]["functionDeclarations"][0]["name"],
         "lookup"
     );
-    let claude = chat_to_claude(&input, "claude-upstream").unwrap();
+    let claude = chat_to_claude(&input, "claude-upstream", false).unwrap();
     assert_eq!(claude["system"], "system");
     assert_eq!(claude["tools"][0]["name"], "lookup");
 }
@@ -986,7 +986,7 @@ fn gemini_audio_and_claude_controls_are_translated() {
             ["voiceName"],
         "Aoede"
     );
-    let claude = chat_to_claude(&input, "claude-sonnet").unwrap();
+    let claude = chat_to_claude(&input, "claude-sonnet", false).unwrap();
     assert_eq!(claude["tool_choice"]["type"], "any");
     assert_eq!(claude["thinking"]["budget_tokens"], 4096);
     assert_eq!(claude["service_tier"], "standard_only");

@@ -135,7 +135,13 @@ pub(crate) fn normalize_tool_turns(payload: &mut Value) {
     }
 }
 
-pub(crate) fn chat_to_claude(input: &Value, original_model: &str) -> Result<Value, String> {
+pub(crate) const OMIT_OPUS_56_INFERRED_DISABLED: &str = "omit_opus_56_inferred_disabled_thinking";
+
+pub(crate) fn chat_to_claude(
+    input: &Value,
+    original_model: &str,
+    omit_opus_56_inferred_disabled: bool,
+) -> Result<Value, String> {
     let root = input
         .as_object()
         .ok_or_else(|| "chat request body must be an object".to_owned())?;
@@ -254,7 +260,7 @@ pub(crate) fn chat_to_claude(input: &Value, original_model: &str) -> Result<Valu
                 output.remove("tools");
             }
         }
-        apply_thinking(root, output, original_model);
+        apply_thinking(root, output, original_model, omit_opus_56_inferred_disabled);
         if let Some(tier) = root.get("service_tier").and_then(Value::as_str) {
             let tier = match tier.to_ascii_lowercase().as_str() {
                 "flex" | "standard" | "standard_only" => "standard_only",
@@ -297,7 +303,12 @@ pub(crate) fn normalize_haiku_thinking(root: &mut Map<String, Value>, model: &st
     }
 }
 
-fn apply_thinking(root: &Map<String, Value>, output: &mut Map<String, Value>, model: &str) {
+fn apply_thinking(
+    root: &Map<String, Value>,
+    output: &mut Map<String, Value>,
+    model: &str,
+    omit_opus_56_inferred_disabled: bool,
+) {
     if let Some(config) = root.get("output_config") {
         // Preserve format extensions and even invalid values for upstream validation.
         output.insert("output_config".into(), config.clone());
@@ -321,11 +332,13 @@ fn apply_thinking(root: &Map<String, Value>, output: &mut Map<String, Value>, mo
             .and_then(Value::as_str)
             .or(effort);
         if let Some(effort) = selected {
-            output.insert(
-                "thinking".into(),
-                json!({"type":
-                if effort.eq_ignore_ascii_case("none") { "disabled" } else { "adaptive" }}),
-            );
+            let disabled = effort.eq_ignore_ascii_case("none");
+            // Some relays reject a synthesized disabled block. Using the
+            // model default changes semantics, so opt in per channel.
+            if !(disabled && model == "claude-opus-5-6" && omit_opus_56_inferred_disabled) {
+                let mode = if disabled { "disabled" } else { "adaptive" };
+                output.insert("thinking".into(), json!({"type":mode}));
+            }
         }
     } else if let Some(effort) = effort {
         let budget = match effort.to_ascii_lowercase().as_str() {
@@ -595,7 +608,7 @@ mod adaptive_thinking_tests {
         body.as_object_mut()
             .unwrap()
             .extend(fields.as_object().unwrap().clone());
-        chat_to_claude(&body, model).unwrap()
+        chat_to_claude(&body, model, false).unwrap()
     }
 
     #[test]
@@ -628,9 +641,6 @@ mod adaptive_thinking_tests {
                 body.get("temperature").is_none(),
                 model == "claude-opus-5-6"
             );
-            let disabled = convert(json!({"reasoning_effort":"none"}), model);
-            assert_eq!(disabled["thinking"], json!({"type":"disabled"}));
-            assert!(disabled.get("output_config").is_none());
             assert!(convert(json!({}), model).get("thinking").is_none());
         }
         for thinking in [
@@ -648,6 +658,38 @@ mod adaptive_thinking_tests {
             assert_eq!(body["top_p"], 0.7);
             assert_eq!(body["top_k"], 10);
         }
+    }
+
+    #[test]
+    fn opus_56_omits_only_inferred_disabled_thinking() {
+        for fields in [
+            json!({"reasoning_effort":"none"}),
+            json!({"reasoning":{"effort":"NONE"}}),
+        ] {
+            let opted_in = |model| chat_to_claude(&fields, model, true).unwrap();
+            assert_eq!(
+                opted_in("claude-opus-5-6"),
+                chat_to_claude(&json!({}), "claude-opus-5-6", true).unwrap()
+            );
+            assert_eq!(
+                convert(fields.clone(), "claude-opus-5-6")["thinking"],
+                json!({"type":"disabled"})
+            );
+            for model in ["claude-opus-5-5", "claude-sonnet-5", "claude-haiku-5-5"] {
+                assert_eq!(opted_in(model)["thinking"], json!({"type":"disabled"}));
+            }
+        }
+        let format = json!({"format":{"type":"text"}});
+        let opted_in = |fields: Value| chat_to_claude(&fields, "claude-opus-5-6", true).unwrap();
+        let wire = opted_in(json!({"reasoning_effort":"none","output_config":format}));
+        assert!(wire.get("thinking").is_none());
+        assert_eq!(wire["output_config"], format);
+        let explicit = opted_in(json!({"reasoning_effort":"none","thinking":{"type":"disabled"}}));
+        assert_eq!(explicit["thinking"], json!({"type":"disabled"}));
+        let override_effort =
+            opted_in(json!({"reasoning_effort":"none","output_config":{"effort":"high"}}));
+        assert_eq!(override_effort["thinking"], json!({"type":"adaptive"}));
+        assert_eq!(override_effort["output_config"]["effort"], "high");
     }
 
     #[test]
@@ -846,7 +888,7 @@ mod haiku_thinking_tests {
         let body = json!({"messages":[{"role":"user","content":"fixture"}],"max_tokens":256,
             "thinking":{"type":"enabled","budget_tokens":2048},"output_config":{"effort":"low"},
             "reasoning_effort":"high","tool_choice":{"type":"function","function":{"name":"lookup"}}});
-        let out = chat_to_claude(&body, "claude-haiku-5-5").unwrap();
+        let out = chat_to_claude(&body, "claude-haiku-5-5", false).unwrap();
         assert_eq!(out["thinking"], json!({"type":"adaptive"}));
         assert_eq!(out["max_tokens"], 256);
         assert_eq!(out["output_config"], json!({"effort":"low"}));
@@ -858,7 +900,7 @@ mod haiku_thinking_tests {
     fn inferred_haiku_adaptive_preserves_explicit_sampling_for_validation() {
         let body = json!({"messages":[{"role":"user","content":"fixture"}],"max_tokens":128,
             "reasoning_effort":"high","temperature":0.2,"top_p":0.8,"top_k":5});
-        let out = chat_to_claude(&body, "claude-haiku-5-5").unwrap();
+        let out = chat_to_claude(&body, "claude-haiku-5-5", false).unwrap();
         assert_eq!(out["thinking"], json!({"type":"adaptive"}));
         assert_eq!(out["output_config"], json!({"effort":"high"}));
         for field in ["max_tokens", "temperature", "top_p", "top_k"] {

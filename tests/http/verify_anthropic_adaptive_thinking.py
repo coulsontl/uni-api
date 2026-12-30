@@ -90,12 +90,15 @@ def main(binary):
             ('haiku-manual-override', 'claude-haiku-5-5', None),
             ('opus55', 'claude-opus-5-5', None),
             ('opus56', 'claude-opus-5-6', None),
+            ('opus56-default', 'claude-opus-5-6', None),
             ('override-opus56', 'claude-opus-4-5', 'claude-opus-5-6'),
             ('override-old-opus', 'claude-opus-5-6', 'claude-opus-4-5'),
         ]:
             prefs = {'cooldown_period': 0}
             if override:
                 prefs['post_body_parameter_overrides'] = {'model': override}
+            if name in ('opus55', 'opus56', 'override-opus56'):
+                prefs['omit_opus_56_inferred_disabled_thinking'] = True
             if name == 'haiku-manual-override':
                 prefs['post_body_parameter_overrides'] = {
                     'thinking': {'type':'enabled','budget_tokens':2048},
@@ -150,6 +153,11 @@ def main(binary):
                     ('override-adaptive', {'reasoning_effort':'high'}, 'adaptive', 'high', 256),
                     ('override-legacy', {'reasoning_effort':'high'}, 'enabled', None, 9216),
                     ('opus55', {'reasoning': {'effort': 'medium'}}, 'adaptive', 'medium', 256),
+                    ('opus55', {'reasoning_effort': 'none'}, 'disabled', None, 256),
+                    ('opus56', {'reasoning_effort': 'none'}, None, None, 256),
+                    ('opus56-default', {'reasoning_effort': 'none'}, 'disabled', None, 256),
+                    ('opus56', {'reasoning_effort': 'none', 'thinking': {'type': 'disabled'}}, 'disabled', None, 256),
+                    ('override-opus56', {'reasoning': {'effort': 'none'}}, None, None, 256),
                     ('opus56', {'reasoning_effort': 'high'}, 'adaptive', 'high', 256),
                     ('override-opus56', {'reasoning': {'effort': 'medium'}}, 'adaptive', 'medium', 256),
                     ('override-old-opus', {'reasoning_effort': 'high'}, 'enabled', None, 9216),
@@ -170,6 +178,8 @@ def main(binary):
                             assert len(upstream.hits)==1
                             wire=upstream.hits[0]
                             assert wire.get('thinking',{}).get('type')==mode,(fields,wire)
+                            if mode is None:
+                                assert 'thinking' not in wire and 'output_config' not in wire, (fields, wire)
                             assert wire.get('output_config',{}).get('effort')==effort,(fields,wire)
                             assert wire['max_tokens']==limit,(fields,wire)
                             assert wire['tool_choice']=={'type':'tool','name':'lookup'}

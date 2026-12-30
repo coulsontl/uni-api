@@ -443,6 +443,11 @@ fn supported_paths() -> Vec<(&'static str, &'static str, &'static str)> {
             "请求改写",
             "string",
         ),
+        (
+            "preferences/omit_opus_56_inferred_disabled_thinking",
+            "请求改写",
+            "boolean",
+        ),
         ("preferences/upstream_stream_mode", "网络与适配", "json"),
         ("preferences/compaction_mode", "网络与适配", "json"),
         ("preferences/explicit_cache_guard", "请求规则", "boolean"),
@@ -576,6 +581,7 @@ pub(crate) fn compile(raw: &Value, previous: &Arc<Provider>) -> Result<Arc<Provi
             crate::routing::filters::ULTRAFAST_ONLY,
             crate::routing::filters::ULTRAFAST_COMPACTION_ONLY,
             crate::providers::interactions::THINKING_SUMMARIES,
+            crate::providers::anthropic::OMIT_OPUS_56_INFERRED_DISABLED,
         ] {
             if p.get(key).is_some_and(|v| !v.is_boolean()) {
                 return Err(field_error(&format!("/preferences/{key}")));
@@ -2172,6 +2178,7 @@ mod tests {
             json!({"/preferences/model_timeout":{"default":"bad"}}),
             json!({"/preferences/headers":{"x":"a\nb"}}),
             json!({"/preferences/api_key_schedule_algorithm":"imaginary"}),
+            json!({"/preferences/omit_opus_56_inferred_disabled_thinking":"true"}),
         ] {
             let set = serde_json::from_value(patch).unwrap();
             assert!(compile(&merge(&raw, &set, &[]), &p).is_err())
