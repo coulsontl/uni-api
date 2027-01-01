@@ -1,6 +1,7 @@
 //! Global preference intent shares the encrypted console settings journal and
 //! atomic restore contract. The reserved scope is never a routable provider.
 use super::settings::{merge, ProviderSettings};
+use crate::providers::anthropic::cache;
 use crate::providers::codex::models::{validate_context_overrides, CONTEXT_OVERRIDES};
 use serde_json::{json, Map, Value};
 
@@ -16,6 +17,7 @@ pub(crate) const KEYS: &[&str] = &[
     "hedging",
     "unknown_upstream_400_retries",
     crate::providers::tool_schema::KEY,
+    cache::KEY,
     CONTEXT_OVERRIDES,
     crate::routing::service_tier::SWITCH,
     crate::routing::service_tier::PERSISTENT_SWITCH,
@@ -33,6 +35,8 @@ pub(crate) fn schema() -> Value {
             json!({"path":format!("/preferences/{k}"),"group":"路由","type":"boolean"})
         } else if *k == crate::providers::tool_schema::KEY {
             json!({"path":format!("/preferences/{k}"),"group":"请求改写","type":"string","note":note(k)})
+        } else if *k == cache::KEY {
+            json!({"path":format!("/preferences/{k}"),"group":"请求改写","type":"json","note":note(k)})
         } else if *k == CONTEXT_OVERRIDES {
             json!({"path":format!("/preferences/{k}"),"group":"Codex 默认上下文","type":"json","note":note(k)})
         } else {
@@ -53,6 +57,7 @@ pub(crate) fn default_value(key: &str) -> Option<Value> {
         }
         "unknown_upstream_400_retries" => json!(0),
         crate::providers::tool_schema::KEY => json!("off"),
+        cache::KEY => cache::defaults(),
         CONTEXT_OVERRIDES => json!({}),
         crate::routing::service_tier::SWITCH => json!(true),
         crate::routing::service_tier::PERSISTENT_SWITCH => json!(false),
@@ -70,6 +75,7 @@ fn validate_preferences(raw: &Value, complete: bool) -> Result<(), String> {
         .ok_or("Invalid global preferences")?;
     let numeric = |v: &Value| v.as_f64().is_some_and(|n| n >= 0.0 && n.is_finite());
     validate_context_overrides(p.get(CONTEXT_OVERRIDES), complete)?;
+    cache::validate(p.get(cache::KEY))?;
     crate::providers::tool_schema::validate(p.get(crate::providers::tool_schema::KEY))?;
     for (k, v) in p {
         if k == crate::routing::unknown_400::KEY {
@@ -197,6 +203,7 @@ pub(crate) fn overlay(
 
 pub(crate) fn note(key: &str) -> &'static str {
     match key {
+        cache::KEY => "Chat 转 Claude Messages 时按上游模型名设置 5 分钟自动缓存。keyed 需要非空 prompt_cache_key，always 无需键，off 关闭。默认仅 claude-fable-5-2 使用 keyed。渠道映射整体替换全局映射，空对象关闭自动缓存。已有缓存指令优先，缓存写入可能产生额外费用。",
         "model_timeout" => "支持统一秒数或按模型设置；条件超时策略优先，具体请求值可在预览中核对。",
         CONTEXT_OVERRIDES => "按公开模型 ID 调整 Codex 模型目录的默认窗口和压缩阈值。",
         "timeout_policy" => "全局规则先匹配，渠道规则再覆盖；未填写的超时项继续继承。",

@@ -1,7 +1,7 @@
-use crate::protocols::content::content_text;
 use crate::runtime::clock::unix_seconds;
 use serde_json::{json, Map, Value};
 
+pub(crate) mod cache;
 pub(crate) mod split_calls;
 
 // Only convert inline Responses screenshots inside a Messages tool result.
@@ -147,7 +147,6 @@ pub(crate) fn chat_to_claude(
         .as_object()
         .ok_or_else(|| "chat request body must be an object".to_owned())?;
     let mut messages = Vec::new();
-    let mut system = Vec::new();
     for message in root
         .get("messages")
         .and_then(Value::as_array)
@@ -158,21 +157,20 @@ pub(crate) fn chat_to_claude(
             .get("role")
             .and_then(Value::as_str)
             .unwrap_or("user");
-        let content = message.get("content").cloned().unwrap_or(Value::Null);
         if role == "system" {
-            if let Some(text) = content_text(Some(&content)) {
-                system.push(text);
-            }
             continue;
         }
+        let content = &message["content"];
         if role == "tool" {
+            let mut result = json!({"type":"tool_result","tool_use_id":message["tool_call_id"],"content":content});
+            cache::copy_marker(message, &mut result);
             messages.push(json!({
                 "role":"user",
-                "content":[{"type":"tool_result","tool_use_id":message.get("tool_call_id").cloned().unwrap_or(Value::Null),"content":content}],
+                "content":[result],
             }));
             continue;
         }
-        let mut blocks = claude_content(&content);
+        let mut blocks = claude_content(content);
         for tool in message
             .get("tool_calls")
             .and_then(Value::as_array)
@@ -184,12 +182,17 @@ pub(crate) fn chat_to_claude(
                 .and_then(Value::as_str)
                 .and_then(|value| serde_json::from_str::<Value>(value).ok())
                 .unwrap_or_else(|| json!({}));
-            blocks.push(json!({
+            let mut call = json!({
                 "type":"tool_use",
                 "id":tool.get("id").cloned().unwrap_or(Value::Null),
                 "name":tool.pointer("/function/name").cloned().unwrap_or(Value::Null),
                 "input":arguments,
-            }));
+            });
+            cache::copy_marker(tool, &mut call);
+            blocks.push(call);
+        }
+        if let Some(last) = blocks.last_mut() {
+            cache::copy_marker(message, last);
         }
         messages.push(json!({
             "role": if role == "assistant" { "assistant" } else { "user" },
@@ -202,22 +205,23 @@ pub(crate) fn chat_to_claude(
         "max_tokens": root.get("max_tokens").cloned().unwrap_or(json!(4096)),
         "stream": false,
     });
-    if !system.is_empty() {
-        output
-            .as_object_mut()
-            .expect("Claude payload object")
-            .insert("system".into(), Value::String(system.join("\n")));
+    cache::copy_marker(input, &mut output);
+    if let Some(system) = cache::system_content(input) {
+        output["system"] = system;
     }
     if let Some(tools) = root.get("tools").and_then(Value::as_array) {
         let tools = tools
             .iter()
             .filter_map(|tool| {
                 let function = tool.get("function")?;
-                Some(json!({
+                let mut definition = json!({
                     "name":function.get("name").cloned().unwrap_or(Value::Null),
                     "description":function.get("description").cloned().unwrap_or(Value::Null),
                     "input_schema":function.get("parameters").cloned().unwrap_or_else(|| json!({"type":"object","properties":{}})),
-                }))
+                });
+                cache::copy_marker(tool, &mut definition);
+                cache::copy_marker(function, &mut definition);
+                Some(definition)
             })
             .collect::<Vec<_>>();
         if !tools.is_empty() {
@@ -407,20 +411,21 @@ pub(crate) fn claude_content(content: &Value) -> Vec<Value> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|item| match item.get("type").and_then(Value::as_str) {
-            Some("text") => Some(json!({"type":"text","text":item.get("text").cloned().unwrap_or(Value::String(String::new()))})),
-            Some("image_url") => item
-                .pointer("/image_url/url")
-                .and_then(Value::as_str)
-                .and_then(|value| {
-                    let data = value.strip_prefix("data:")?;
+        .filter_map(|item| {
+            let mut block = match item.get("type").and_then(Value::as_str)? {
+                "text" => json!({"type":"text","text":item.get("text").cloned().unwrap_or_else(|| json!(""))}),
+                "image_url" => {
+                    let data = item.pointer("/image_url/url")?.as_str()?.strip_prefix("data:")?;
                     let (metadata, body) = data.split_once(',')?;
-                    Some(json!({
+                    json!({
                         "type":"image",
                         "source":{"type":"base64","media_type":metadata.split(';').next().unwrap_or("image/png"),"data":body},
-                    }))
-                }),
-            _ => None,
+                    })
+                }
+                _ => return None,
+            };
+            cache::copy_marker(item, &mut block);
+            Some(block)
         })
         .collect()
 }

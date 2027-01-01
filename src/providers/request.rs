@@ -632,7 +632,17 @@ pub(crate) fn build_attempt(
             let mut target = serde_json::Map::from_iter([("model".into(), json!(original_model))]);
             apply_overrides(&mut target, provider, request_model);
             let target_model = target.get("model").and_then(Value::as_str).unwrap_or("");
-            payload = convert_claude(&mut payload, target_model)?;
+            let mut wire = convert_claude(&mut payload, target_model)?;
+            if path == "/v1/chat/completions" {
+                // Run before body overrides so channel removals still win.
+                super::anthropic::cache::apply_auto(
+                    &payload,
+                    &mut wire,
+                    &provider.preferences,
+                    global,
+                );
+            }
+            payload = wire;
             (
                 messages_url(provider.base_url.as_ref())?,
                 ResponseAdapter::ClaudeToChat,
@@ -642,6 +652,8 @@ pub(crate) fn build_attempt(
         "aws" if wire_path == "/v1/chat/completions" => {
             payload = convert_claude(&mut payload, original_model)?;
             if let Some(root) = payload.as_object_mut() {
+                // Bedrock Runtime supports block breakpoints but not automatic caching.
+                root.remove("cache_control");
                 root.remove("model");
                 root.remove("stream");
                 root.insert(

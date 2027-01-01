@@ -1,4 +1,5 @@
 use crate::config::snapshot::SNAPSHOT_SCHEMA_VERSION;
+use crate::providers::anthropic::cache;
 use crate::providers::codex::models::{validate_context_overrides, CONTEXT_OVERRIDES};
 use crate::runtime::clock::unix_millis;
 use serde_json::{json, Value};
@@ -29,6 +30,7 @@ pub(crate) fn compile_config_document(
             .and_then(|p| p.get(CONTEXT_OVERRIDES)),
         true,
     )?;
+    cache::validate(root.get("preferences").and_then(|p| p.get(cache::KEY)))?;
     crate::providers::tool_schema::validate(
         root.get("preferences")
             .and_then(|p| p.get(crate::providers::tool_schema::KEY)),
@@ -51,6 +53,7 @@ pub(crate) fn compile_config_document(
         .flatten()
     {
         compile_model_protocols(provider)?;
+        cache::validate(provider.get("preferences").and_then(|p| p.get(cache::KEY)))?;
         crate::providers::tool_schema::validate(
             provider
                 .get("preferences")

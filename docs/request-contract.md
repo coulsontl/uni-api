@@ -76,6 +76,44 @@ fixtures. `scripts/verify-http.py` also runs the existing endpoint regressions.
 
 ### Chat conversion and model compatibility
 
+#### Claude prompt caching
+
+On `/v1/chat/completions` requests converted to Claude Messages, the adapter
+preserves explicit `cache_control` and its TTL on the request, system text
+blocks, text and inline image blocks, tool definitions, calls and results.
+Bedrock Runtime accepts block markers only. A marked system message stays
+block-structured to preserve its breakpoint. A message-level marker goes on
+its last converted block, where an existing block marker takes priority.
+
+The global or channel `preferences.claude_chat_auto_cache` setting maps exact
+upstream model names to modes. The built-in configuration is
+
+```yaml
+preferences:
+  claude_chat_auto_cache:
+    claude-fable-5-2: keyed
+```
+
+* `keyed` requires a nonblank string `prompt_cache_key`.
+* `always` also enables automatic caching for clients that omit the key.
+* `off` and omitted models disable injection. A channel map replaces the
+  global map, so `{}` disables all inferred writes on that channel.
+
+For eligible Chat requests on the `claude` engine, the gateway adds the
+[automatic caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
+directive `{"cache_control":{"type":"ephemeral"}}` with the default five-minute
+TTL. Explicit cache markers or `prompt_cache_options` suppress injection.
+The OpenAI routing key stays local. Native Messages, Responses, Bedrock
+and Vertex receive no inferred directive. Each attempt checks its resolved
+model independently, then applies configured request body overrides.
+
+Cache writes can cost more than uncached input. Reuse depends on shared
+prefixes, provider support and cache lifetime. Check the reported
+`cache_creation_input_tokens` and `cache_read_input_tokens` to verify actual
+writes and hits. The gateway never infers usage from the presence of a key.
+
+#### Other model compatibility
+
 For Gemini, the leading sequence of system and text-only developer messages
 becomes ordered parts of `systemInstruction`. A developer message after a
 conversation turn stays in that turn's context. `max_completion_tokens` takes

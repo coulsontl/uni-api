@@ -443,6 +443,7 @@ fn supported_paths() -> Vec<(&'static str, &'static str, &'static str)> {
             "请求改写",
             "string",
         ),
+        ("preferences/claude_chat_auto_cache", "请求改写", "json"),
         (
             "preferences/omit_opus_56_inferred_disabled_thinking",
             "请求改写",
@@ -601,6 +602,9 @@ pub(crate) fn compile(raw: &Value, previous: &Arc<Provider>) -> Result<Arc<Provi
                 return Err(field_error(&format!("/preferences/{key}")));
             }
         }
+        crate::providers::anthropic::cache::validate(
+            p.get(crate::providers::anthropic::cache::KEY),
+        )?;
         crate::providers::tool_schema::validate(p.get(crate::providers::tool_schema::KEY))?;
         if let Some(mode) = p.get("upstream_stream_mode") {
             crate::providers::stream_mode::validate(mode)?;
@@ -2195,6 +2199,7 @@ mod tests {
             json!({"/preferences/api_key_schedule_algorithm":"imaginary"}),
             json!({"/preferences/omit_opus_56_inferred_disabled_thinking":"true"}),
             json!({"/preferences/normalize_opus_56_manual_thinking":"true"}),
+            json!({"/preferences/claude_chat_auto_cache":{"claude-fable-5-2":true}}),
             json!({"/preferences/astra_minimal_to_low":0}),
             json!({"/preferences/astra_images_via_responses":"yes"}),
         ] {
