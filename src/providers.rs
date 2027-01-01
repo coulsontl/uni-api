@@ -1,4 +1,5 @@
 pub(crate) mod anthropic;
+pub(crate) mod astra_images;
 pub(crate) mod balances;
 pub(crate) mod cloud;
 pub(crate) mod codex;

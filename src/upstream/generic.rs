@@ -2493,6 +2493,7 @@ async fn prepare_upstream_attempt(
         request_type: prepared.request_type,
         tool_use: false,
         audio: false,
+        conflicting_effort: false,
         reasoning_effort: None,
         stream: prepared.downstream_stream,
         media: Default::default(),
@@ -2963,7 +2964,11 @@ async fn dispatch_upstream_attempt(
         });
     }
     let collect_responses = !translated_interactions
-        && (endpoint == "/v1/responses" || prepared.adapter == ResponseAdapter::ResponsesToChat)
+        && (endpoint == "/v1/responses"
+            || matches!(
+                prepared.adapter,
+                ResponseAdapter::ResponsesToChat | ResponseAdapter::ResponsesToImages
+            ))
         && prepared.upstream_stream
         && !prepared.downstream_stream
         && crate::providers::stream_mode::responses_wire(&provider.engine, &prepared.url);
@@ -2980,7 +2985,10 @@ async fn dispatch_upstream_attempt(
         )
         .await
         .map_err(|failure| AttemptFailure {
-            failure_reason: if failure.outcome["failure_reason"]
+            failure_reason: if prepared.adapter == ResponseAdapter::ResponsesToImages {
+                // A tool may already have generated a billable image before a missing terminal.
+                "local_collection_after_output"
+            } else if failure.outcome["failure_reason"]
                 == crate::protocols::responses::processor::EMPTY_ACCESS_PROGRAMS
             {
                 crate::protocols::responses::processor::EMPTY_ACCESS_PROGRAMS
@@ -3691,6 +3699,15 @@ async fn dispatch_upstream_attempt(
     let normalized = match prepared.adapter {
         ResponseAdapter::Search => normalize_search_response(&prepared.url, &upstream),
         ResponseAdapter::ResponsesToChat => responses_to_chat(&upstream, &prepared.original_model),
+        ResponseAdapter::ResponsesToImages => crate::providers::astra_images::response(upstream)
+            .map_err(|detail| AttemptFailure {
+                status: StatusCode::BAD_GATEWAY,
+                failure_reason: "local_collection_after_output".into(),
+                detail: detail.into(),
+                upstream_url: prepared.url.clone(),
+                response: None,
+                refusal: None,
+            })?,
         ResponseAdapter::GeminiToChat if native_gemini => upstream,
         ResponseAdapter::GeminiToChat => {
             let mut normalized = crate::providers::gemini::gemini_to_chat_with_tool_text_offsets(

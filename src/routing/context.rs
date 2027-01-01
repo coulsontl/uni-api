@@ -10,6 +10,7 @@ pub(crate) struct RequestFacts {
     pub endpoint: String,
     pub body_bytes: u64,
     pub request_type: Option<&'static str>,
+    pub conflicting_effort: bool,
     pub reasoning_effort: Option<String>,
     pub stream: bool,
     pub tool_use: bool,
@@ -39,6 +40,8 @@ impl RequestFacts {
             endpoint: endpoint.trim_end_matches('/').into(),
             body_bytes,
             request_type: crate::routing::filters::request_type_for_endpoint(object, endpoint),
+            conflicting_effort: payload
+                .is_some_and(crate::routing::service_tier::conflicting_effort),
             reasoning_effort: if crate::protocols::interactions::is_route(endpoint) {
                 payload
                     .and_then(|body| body.pointer("/generation_config/thinking_level"))

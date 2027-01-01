@@ -320,13 +320,53 @@ pub(crate) fn restrict(
     Some(provider)
 }
 
+pub(crate) const ASTRA_MINIMAL_TO_LOW: &str = "astra_minimal_to_low";
+
+fn persistent_effort(value: &str) -> bool {
+    matches!(value.trim(), PERSISTENT | PERSISTENT_EFFORT)
+}
+
+pub(crate) fn astra_effort(value: &str, provider: &Provider) -> Option<&'static str> {
+    if persistent_effort(value) {
+        Some(PERSISTENT_EFFORT)
+    } else if value.trim() == "minimal"
+        && provider.preferences.get(ASTRA_MINIMAL_TO_LOW) == Some(&Value::Bool(true))
+    {
+        Some("low")
+    } else {
+        None
+    }
+}
+
+// An ambiguous flat/nested pair must never select one capability and send another.
+pub(crate) fn conflicting_effort(body: &Value) -> bool {
+    let (Some(flat), Some(reasoning)) = (body.get("reasoning_effort"), body.get("reasoning"))
+    else {
+        return false;
+    };
+    let known = |v: &Value| {
+        v.as_str()
+            .is_some_and(|s| persistent_effort(s) || s.trim() == "minimal")
+    };
+    let Some(nested) = reasoning.get("effort") else {
+        return !reasoning.is_object() && known(flat);
+    };
+    (known(flat) || known(nested))
+        && flat != nested
+        && !(flat.as_str().is_some_and(persistent_effort)
+            && nested.as_str().is_some_and(persistent_effort))
+}
+
 pub(crate) fn persistent_request(
     facts: &crate::routing::context::RequestFacts,
     provider: &Provider,
 ) -> bool {
     facts.endpoint == ENDPOINT
         && facts.request_type != Some("compaction")
-        && facts.reasoning_effort.as_deref() == Some(PERSISTENT_EFFORT)
+        && facts
+            .reasoning_effort
+            .as_deref()
+            .is_some_and(persistent_effort)
         && (facts.model == PERSISTENT_MODEL
             || provider
                 .models

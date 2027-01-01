@@ -2033,6 +2033,43 @@ fn non_400_failures_keep_the_existing_retry_policy() {
 }
 
 #[test]
+fn astra_wire_effort_respects_exclusions_and_compaction() {
+    use crate::routing::{filters, service_tier};
+    let mut p = provider();
+    let target = service_tier::PERSISTENT_MODEL;
+    Arc::make_mut(&mut p.models).insert("alias".into(), target.into());
+    Arc::make_mut(&mut p.preferences)
+        .insert(service_tier::ASTRA_MINIMAL_TO_LOW.into(), json!(true));
+    p.excluded_request_rules = Arc::new(vec![
+        json!({"match":{"reasoning_effort":["disabled","low"]}}),
+    ]);
+    for level in ["persistent", "minimal"] {
+        assert!(!filters::provider_accepts_request_rules(
+            &p,
+            "/v1/responses",
+            "alias",
+            Some(level),
+            None
+        ));
+        assert!(filters::provider_accepts_request_rules(
+            &p,
+            "/v1/responses",
+            "alias",
+            Some(level),
+            Some("compaction")
+        ));
+        for compact in [true, false] {
+            let mut body = json!({"model":"alias","input":[{"type":"compaction_trigger"}],"reasoning":{"effort":level}});
+            if compact {
+                body["input"] = json!([]);
+            }
+            compile_payload(&mut body, &p, "alias", target, "codex", compact).unwrap();
+            assert_eq!(body["reasoning"]["effort"], level);
+        }
+    }
+}
+
+#[test]
 fn request_capability_switches_are_default_open_and_independent() {
     use crate::routing::{context::RequestFacts, filters, service_tier};
     let mut p = provider();
@@ -2057,6 +2094,16 @@ fn request_capability_switches_are_default_open_and_independent() {
     ));
     Arc::make_mut(&mut p.preferences).insert(filters::ALLOW_PERSISTENT.into(), json!(false));
     assert!(!accepts(&p, &persistent));
+    assert!(!accepts(
+        &p,
+        &facts(json!({"reasoning":{"effort":"persistent"}}))
+    ));
+    assert!(accepts(
+        &p,
+        &facts(
+            json!({"reasoning":{"effort":"persistent"},"input":[{"type":"compaction_trigger"}]})
+        )
+    ));
     assert!(accepts(&p, &ordinary));
     assert!(accepts(
         &p,

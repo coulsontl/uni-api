@@ -99,6 +99,7 @@ def main(binary):
                 prefs['post_body_parameter_overrides'] = {'model': override}
             if name in ('opus55', 'opus56', 'override-opus56'):
                 prefs['omit_opus_56_inferred_disabled_thinking'] = True
+                prefs['normalize_opus_56_manual_thinking'] = True
             if name == 'haiku-manual-override':
                 prefs['post_body_parameter_overrides'] = {
                     'thinking': {'type':'enabled','budget_tokens':2048},
@@ -154,6 +155,7 @@ def main(binary):
                     ('override-legacy', {'reasoning_effort':'high'}, 'enabled', None, 9216),
                     ('opus55', {'reasoning': {'effort': 'medium'}}, 'adaptive', 'medium', 256),
                     ('opus55', {'reasoning_effort': 'none'}, 'disabled', None, 256),
+                    ('opus56', {'thinking':{'type':'enabled','budget_tokens':1024}}, 'adaptive', None, 256),
                     ('opus56', {'reasoning_effort': 'none'}, None, None, 256),
                     ('opus56-default', {'reasoning_effort': 'none'}, 'disabled', None, 256),
                     ('opus56', {'reasoning_effort': 'none', 'thinking': {'type': 'disabled'}}, 'disabled', None, 256),
@@ -245,6 +247,20 @@ def main(binary):
                 upstream.hits=[];status,_=request('/v1/messages',body)
                 assert status==200 and upstream.hits[0]['messages']==body['messages']
                 assert upstream.hits[0]['output_config']==body['output_config'];count+=1
+                for key, budget, expected_status, adapted in [
+                    ('opus56', 1024, 200, True), ('override-opus56', 2048, 200, True),
+                    ('opus56', 1023, 400, False), ('opus56', '1024', 400, False),
+                    ('opus56-default', 1024, 400, False), ('opus55', 1024, 400, False),
+                ]:
+                    manual = {'type':'enabled','budget_tokens':budget,'display':'summarized'}
+                    sample = {**body, 'max_tokens':64, 'thinking':manual}
+                    upstream.hits = []
+                    status, _ = request('/v1/messages', sample, key)
+                    wire, = upstream.hits
+                    assert status == expected_status and wire['max_tokens'] == 64, (key, status, wire)
+                    assert wire['thinking'] == ({'type':'adaptive','display':'summarized'} if adapted else manual)
+                    assert wire['messages'] == sample['messages'] and wire['output_config'] == sample['output_config']
+                    count += 1
                 # Haiku's legacy native Messages format must normalize at the
                 # same outbound boundary as Chat/Responses, after model overrides.
                 signed_history = [

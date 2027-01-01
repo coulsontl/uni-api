@@ -183,16 +183,33 @@ pub(crate) fn provider_accepts_request_rules(
         .get(request_model)
         .map(String::as_str)
         .unwrap_or(request_model);
-    !provider.excluded_request_rules.iter().any(|rule| {
-        exclude_request_rule_matches(
-            rule,
-            endpoint,
-            request_model,
-            upstream_model,
-            reasoning_effort,
-            request_type,
-        )
-    })
+    let excluded = |effort| {
+        provider.excluded_request_rules.iter().any(|rule| {
+            exclude_request_rule_matches(
+                rule,
+                endpoint,
+                request_model,
+                upstream_model,
+                effort,
+                request_type,
+            )
+        })
+    };
+    if excluded(reasoning_effort) {
+        return false;
+    }
+    // Respect exclusions written for either the public spelling or the wire value.
+    if endpoint == super::service_tier::ENDPOINT
+        && request_type != Some("compaction")
+        && upstream_model == super::service_tier::PERSISTENT_MODEL
+    {
+        if let Some(wire) =
+            reasoning_effort.and_then(|v| super::service_tier::astra_effort(v, provider))
+        {
+            return !excluded(Some(wire));
+        }
+    }
+    true
 }
 
 pub(crate) fn exclude_request_rule_matches(

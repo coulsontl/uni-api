@@ -90,6 +90,32 @@ the model choose its default and may change token usage. Explicit thinking
 survives this setting. A group rule can separately remove explicit fields
 including those on native Messages requests.
 
+The separate channel setting `preferences.normalize_opus_56_manual_thinking`
+defaults to false. On Opus 5.6 Messages, including converted requests, it
+changes explicit enabled thinking with an integer budget of at least 1024 to
+adaptive thinking. Only the budget is removed. The adapter preserves other
+thinking fields and does not infer an effort or raise the output limit.
+
+For `gpt-6.3-astra` Responses generation, including aliases, the public
+`persistent` and wire `disabled` effort select the same capability and evidence.
+The gateway sends `reasoning.effort=disabled`. Conflicting flat and nested
+values are rejected. Compaction is exempt. The optional channel preference
+`astra_minimal_to_low` maps minimal to low, which may affect latency and usage.
+Rules can exclude either spelling. Each retry uses the original request.
+Other transport rules, including Codex field removal, still apply.
+
+Set `preferences.astra_images_via_responses` to true only on Astra channels
+verified to support the Responses image generation tool. These channels are
+preferred for single-image JSON generations and multipart edits. Edits take
+PNG, JPEG or WebP files in order via `image` or `image[]`. The multipart
+`group` label stays local. Size, quality, background, output format, output
+compression and moderation map to tool options. Streaming to the caller, masks,
+URL output, multiple outputs and unmapped fields require a native Images route.
+Without one, unsupported requests fail before dispatch. A completed upstream
+response must contain a single completed image call with valid base64 and a
+supported image signature. The client receives Images JSON with `b64_json`
+and the upstream usage when available. Collection failures stop retries.
+
 ### Group request body rules
 
 A route group's public `body_overrides` is a single object, scoped to its ID.

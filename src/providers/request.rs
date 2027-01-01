@@ -157,6 +157,42 @@ pub(crate) fn build_attempt(
     if !crate::routing::filters::provider_accepts_endpoint(provider, path) {
         return Err("Provider does not support this endpoint".into());
     }
+    if method == Method::POST && super::astra_images::enabled(provider, path, original_model) {
+        if !super::astra_images::supported(provider, request_model) {
+            return Err("Astra image generation requires an enabled Responses tool channel".into());
+        }
+        let bridge = PreparedInput {
+            _memory_reservations: input._memory_reservations.clone(),
+            payload: Some(super::astra_images::request(input, path, request_model)?),
+            replay: None,
+            observation: input.observation.clone(),
+            default_model: request_model.into(),
+            content_type: "application/json".into(),
+        };
+        let mut attempt = build_attempt(
+            provider,
+            global,
+            provider_key,
+            request_model,
+            original_model,
+            method,
+            &Uri::from_static("/v1/responses"),
+            "/v1/responses",
+            &HeaderMap::new(),
+            &bridge,
+            request_id,
+        )?;
+        if !attempt.upstream_stream
+            || attempt.adapter != ResponseAdapter::Passthrough
+            || attempt.wire_model.as_deref() != Some(original_model)
+            || !matches!(&attempt.body, AttemptBody::Json(body) if crate::routing::filters::provider_accepts_body(provider,body.len() as u64))
+        {
+            return Err("Astra image request conflicts with Responses channel settings".into());
+        }
+        attempt.adapter = ResponseAdapter::ResponsesToImages;
+        attempt.downstream_stream = false;
+        return Ok(attempt);
+    }
     if crate::protocols::interactions::is_route(path) {
         if !super::interactions::supports_model(provider, request_model) {
             return Err("Interactions requires a text generation model".into());
@@ -409,6 +445,9 @@ pub(crate) fn build_attempt(
     }
     let mut repaired_calls = Default::default();
     if downstream_protocol == DownstreamProtocol::ResponsesCompat {
+        if request_type != Some("compaction") {
+            super::responses::normalize_astra_effort(&mut payload, provider, original_model)?;
+        }
         if matches!(engine.as_str(), "claude" | "vertex-claude" | "aws") {
             // The original Responses item IDs are lost during Chat conversion.
             repaired_calls = super::anthropic::split_calls::repair(&mut payload);
@@ -475,7 +514,18 @@ pub(crate) fn build_attempt(
     let estimated_video_tokens = (path == "/v1/video/tasks")
         .then(|| estimate_video_tokens(&payload))
         .flatten();
-    let convert_claude = |payload: &Value, model: &str| {
+    let opus_manual = provider
+        .preferences
+        .get(super::anthropic::NORMALIZE_OPUS_56_MANUAL)
+        .and_then(Value::as_bool)
+        == Some(true);
+    let convert_claude = |payload: &mut Value, model: &str| {
+        // Convert before the legacy budget can increase max_tokens.
+        if opus_manual && model == "claude-opus-5-6" {
+            if let Some(root) = payload.as_object_mut() {
+                super::anthropic::normalize_manual_thinking(root, model, true);
+            }
+        }
         let omit_disabled = provider
             .preferences
             .get(super::anthropic::OMIT_OPUS_56_INFERRED_DISABLED)
@@ -571,7 +621,7 @@ pub(crate) fn build_attempt(
             )
         }
         "vertex-claude" if wire_path == "/v1/chat/completions" => {
-            payload = convert_claude(&payload, original_model)?;
+            payload = convert_claude(&mut payload, original_model)?;
             (
                 vertex_claude_url(provider, original_model)?,
                 ResponseAdapter::ClaudeToChat,
@@ -582,7 +632,7 @@ pub(crate) fn build_attempt(
             let mut target = serde_json::Map::from_iter([("model".into(), json!(original_model))]);
             apply_overrides(&mut target, provider, request_model);
             let target_model = target.get("model").and_then(Value::as_str).unwrap_or("");
-            payload = convert_claude(&payload, target_model)?;
+            payload = convert_claude(&mut payload, target_model)?;
             (
                 messages_url(provider.base_url.as_ref())?,
                 ResponseAdapter::ClaudeToChat,
@@ -590,7 +640,7 @@ pub(crate) fn build_attempt(
             )
         }
         "aws" if wire_path == "/v1/chat/completions" => {
-            payload = convert_claude(&payload, original_model)?;
+            payload = convert_claude(&mut payload, original_model)?;
             if let Some(root) = payload.as_object_mut() {
                 root.remove("model");
                 root.remove("stream");
@@ -921,7 +971,7 @@ pub(crate) fn build_attempt(
                     .unwrap_or("")
                     .to_owned()
             };
-            crate::providers::anthropic::normalize_haiku_thinking(root, &target_model);
+            super::anthropic::normalize_manual_thinking(root, &target_model, opus_manual);
         }
     }
     // Apply wire preferences after channel overrides and protocol conversion.

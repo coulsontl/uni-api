@@ -203,14 +203,14 @@ pub async fn handle(state: AppState, request: Request, resource_wait: Duration) 
     if request_model.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "Request model is required");
     }
-    if path != "/v1/moderations"
+    let moderate = path != "/v1/moderations"
         && !moderation_done
         && state
             .runtime
             .moderation_enabled(&headers)
             .await
-            .unwrap_or(false)
-    {
+            .unwrap_or(false);
+    if moderate {
         let text = input.payload.as_ref().and_then(|payload| {
             if native_interactions {
                 interactions::moderation_text(payload)
@@ -275,7 +275,7 @@ pub async fn handle(state: AppState, request: Request, resource_wait: Duration) 
             );
         }
     }
-    let (input, image_reservations, has_mp4) = match if native_interactions {
+    let (mut input, image_reservations, has_mp4) = match if native_interactions {
         Ok((input, Vec::new(), false))
     } else {
         prepare_image_inputs(&state, input, path == "/v1/chat/completions").await
@@ -283,6 +283,30 @@ pub async fn handle(state: AppState, request: Request, resource_wait: Duration) 
         Ok(prepared) => prepared,
         Err((status, detail)) => return json_error(status, &detail),
     };
+    if method == Method::POST
+        && matches!(path.as_str(), "/v1/images/generations" | "/v1/images/edits")
+    {
+        if let Err((status, detail)) = crate::providers::astra_images::prepare(
+            &state,
+            &mut resolved,
+            &mut input,
+            &path,
+            &request_model,
+        )
+        .await
+        {
+            return json_error(status, &detail);
+        }
+        // The initial multipart spool contains only a model. Check the edit
+        // prompt as soon as it becomes available, before any tool dispatch.
+        if moderate && input.replay.is_some() {
+            if let Some(text) = input.payload.as_ref().and_then(moderation_text) {
+                if let Err(response) = run_moderation_preflight(&state, &headers, &text).await {
+                    return response;
+                }
+            }
+        }
+    }
     if has_mp4 {
         resolved.retain_providers(|provider| {
             crate::providers::gemini::uses_native_api(&provider.engine)

@@ -448,6 +448,17 @@ fn supported_paths() -> Vec<(&'static str, &'static str, &'static str)> {
             "请求改写",
             "boolean",
         ),
+        (
+            "preferences/normalize_opus_56_manual_thinking",
+            "请求改写",
+            "boolean",
+        ),
+        ("preferences/astra_minimal_to_low", "请求改写", "boolean"),
+        (
+            "preferences/astra_images_via_responses",
+            "网络与适配",
+            "boolean",
+        ),
         ("preferences/upstream_stream_mode", "网络与适配", "json"),
         ("preferences/compaction_mode", "网络与适配", "json"),
         ("preferences/explicit_cache_guard", "请求规则", "boolean"),
@@ -582,6 +593,9 @@ pub(crate) fn compile(raw: &Value, previous: &Arc<Provider>) -> Result<Arc<Provi
             crate::routing::filters::ULTRAFAST_COMPACTION_ONLY,
             crate::providers::interactions::THINKING_SUMMARIES,
             crate::providers::anthropic::OMIT_OPUS_56_INFERRED_DISABLED,
+            crate::providers::anthropic::NORMALIZE_OPUS_56_MANUAL,
+            crate::routing::service_tier::ASTRA_MINIMAL_TO_LOW,
+            crate::providers::astra_images::KEY,
         ] {
             if p.get(key).is_some_and(|v| !v.is_boolean()) {
                 return Err(field_error(&format!("/preferences/{key}")));
@@ -1317,8 +1331,9 @@ impl GatewayRuntime {
                 .get("endpoint")
                 .and_then(Value::as_str)
                 .unwrap_or("/v1/responses");
-            let protocol = crate::protocols::interactions::is_route(endpoint)
-                .then(|| crate::config::model_protocol::effective(compiled.clone(), request_model));
+            let protocol = (crate::protocols::interactions::is_route(endpoint)
+                || crate::providers::astra_images::enabled(&compiled, endpoint, upstream))
+            .then(|| crate::config::model_protocol::effective(compiled.clone(), request_model));
             let compiled = protocol.as_deref().unwrap_or(&compiled);
             let stream = input
                 .sample
@@ -1386,7 +1401,7 @@ impl GatewayRuntime {
             }
             // Payload may contain configured secrets. Only the field names leave
             // the gateway preview; unredacted headers/body never enter logs.
-            previews[index]["sample"] = json!({"model":request_model,"upstream_model":upstream,"endpoint":endpoint,"timeouts":timeout,"excluded_endpoint":compiled.excluded_endpoints.iter().any(|e|e==endpoint),"excluded_request_type":excluded_type,"engine":compiled.engine.as_ref(),"base_url":compiled.base_url.as_ref(),"wire_request":wire,"excluded_rule":!crate::routing::filters::provider_accepts_request_rules(compiled,endpoint,request_model,input.sample.get("reasoning_effort").and_then(Value::as_str),request_type),"body":redact_at(&json!({"preferences":{"post_body_parameter_overrides":body}}),"")["preferences"]["post_body_parameter_overrides"]});
+            previews[index]["sample"] = json!({"model":request_model,"upstream_model":upstream,"endpoint":endpoint,"timeouts":timeout,"excluded_endpoint":compiled.excluded_endpoints.iter().any(|e|e==endpoint),"excluded_request_type":excluded_type,"engine":compiled.engine.as_ref(),"base_url":compiled.base_url.as_ref(),"wire_request":wire,"excluded_rule":!crate::routing::filters::provider_accepts_request_rules(compiled,endpoint,request_model,input.sample.get("reasoning_effort").and_then(Value::as_str).or(facts.reasoning_effort.as_deref()),request_type),"body":redact_at(&json!({"preferences":{"post_body_parameter_overrides":body}}),"")["preferences"]["post_body_parameter_overrides"]});
         }
         for p in &mut previews {
             let name = p["provider"].as_str().unwrap().to_owned();
@@ -2179,6 +2194,9 @@ mod tests {
             json!({"/preferences/headers":{"x":"a\nb"}}),
             json!({"/preferences/api_key_schedule_algorithm":"imaginary"}),
             json!({"/preferences/omit_opus_56_inferred_disabled_thinking":"true"}),
+            json!({"/preferences/normalize_opus_56_manual_thinking":"true"}),
+            json!({"/preferences/astra_minimal_to_low":0}),
+            json!({"/preferences/astra_images_via_responses":"yes"}),
         ] {
             let set = serde_json::from_value(patch).unwrap();
             assert!(compile(&merge(&raw, &set, &[]), &p).is_err())

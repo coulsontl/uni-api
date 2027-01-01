@@ -204,6 +204,19 @@ def main():
                 assert call("POST", "/v1/responses", as_request, "persistent-caller")[0] == 200
                 hit, = upstream.hits
                 assert hit[0].startswith("/persistent-verified/") and hit[1] == "Bearer first-persistent-verified" and hit[2]["reasoning"] == {"effort": "disabled"}, hit
+                for fields in [
+                    {"reasoning": {"effort": "persistent", "summary": "auto"}},
+                    {"reasoning_effort": "persistent", "reasoning": {"summary": "auto"}},
+                    {"reasoning_effort": "disabled", "reasoning": {"effort": "persistent", "summary": "auto"}},
+                ]:
+                    upstream.hits.clear()
+                    assert call("POST", "/v1/responses", {**as_request, **fields}, "persistent-caller")[0] == 200
+                    hit, = upstream.hits
+                    assert hit[0].startswith("/persistent-verified/") and hit[1] == "Bearer first-persistent-verified"
+                    assert hit[2]["reasoning"] == {"effort": "disabled", "summary": "auto"} and "reasoning_effort" not in hit[2]
+                upstream.hits.clear()
+                assert call("POST", "/v1/responses", dict(as_request, reasoning_effort="high"), "persistent-caller")[0] == 400
+                assert not upstream.hits
                 # Existing receipts must keep working without a new billable probe.
                 for age in (7, 365):
                     setting(as_probe["provider"], {receipt: probe["checked_at"] - age * 86400},

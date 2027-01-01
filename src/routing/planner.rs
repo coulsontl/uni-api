@@ -187,6 +187,20 @@ impl GatewayRuntime {
                 ));
             }
         }
+        if facts.conflicting_effort
+            && facts.endpoint == service_tier::ENDPOINT
+            && facts.request_type != Some("compaction")
+            && providers.iter().any(|p| {
+                p.models
+                    .get(&facts.model)
+                    .is_some_and(|m| m == service_tier::PERSISTENT_MODEL)
+            })
+        {
+            return Err(reject(
+                StatusCode::BAD_REQUEST,
+                "Conflicting reasoning_effort and reasoning.effort",
+            ));
+        }
         let persistent = providers
             .iter()
             .any(|provider| service_tier::persistent_request(facts, provider));

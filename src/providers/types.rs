@@ -8,6 +8,7 @@ pub(crate) enum ResponseAdapter {
     Passthrough,
     Search,
     ResponsesToChat,
+    ResponsesToImages,
     GeminiToChat,
     ClaudeToChat,
     CohereToChat,

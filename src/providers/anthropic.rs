@@ -135,6 +135,7 @@ pub(crate) fn normalize_tool_turns(payload: &mut Value) {
     }
 }
 
+pub(crate) const NORMALIZE_OPUS_56_MANUAL: &str = "normalize_opus_56_manual_thinking";
 pub(crate) const OMIT_OPUS_56_INFERRED_DISABLED: &str = "omit_opus_56_inferred_disabled_thinking";
 
 pub(crate) fn chat_to_claude(
@@ -284,8 +285,12 @@ fn uses_adaptive_thinking(model: &str) -> bool {
 // Haiku 5.5 rejects the legacy manual-thinking shape even on native Messages.
 // Keep this independent of Chat conversion, and run it again after channel
 // overrides. A token budget is not equivalent to an effort level.
-pub(crate) fn normalize_haiku_thinking(root: &mut Map<String, Value>, model: &str) {
-    if model != "claude-haiku-5-5" {
+pub(crate) fn normalize_manual_thinking(
+    root: &mut Map<String, Value>,
+    model: &str,
+    opus_enabled: bool,
+) {
+    if model != "claude-haiku-5-5" && !(opus_enabled && model == "claude-opus-5-6") {
         return;
     }
     let Some(thinking) = root.get_mut("thinking").and_then(Value::as_object_mut) else {
@@ -355,7 +360,7 @@ fn apply_thinking(
             );
         }
     }
-    normalize_haiku_thinking(output, model);
+    normalize_manual_thinking(output, model, false);
     let mode = output
         .get("thinking")
         .and_then(|v| v.get("type"))
@@ -810,11 +815,11 @@ mod adaptive_thinking_tests {
 
 #[cfg(test)]
 mod haiku_thinking_tests {
-    use super::{chat_to_claude, normalize_haiku_thinking};
+    use super::{chat_to_claude, normalize_manual_thinking};
     use serde_json::{json, Value};
 
     fn normalize(mut value: Value, model: &str) -> Value {
-        normalize_haiku_thinking(value.as_object_mut().unwrap(), model);
+        normalize_manual_thinking(value.as_object_mut().unwrap(), model, false);
         value
     }
 

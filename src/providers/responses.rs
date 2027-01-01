@@ -69,6 +69,39 @@ pub(crate) fn prompt_compaction(provider: &Provider, model: &str, upstream: &str
     }
 }
 
+pub(crate) fn normalize_astra_effort(
+    payload: &mut Value,
+    provider: &Provider,
+    model: &str,
+) -> Result<(), String> {
+    use crate::routing::{filters, service_tier};
+    if model != service_tier::PERSISTENT_MODEL
+        || payload
+            .as_object()
+            .and_then(filters::detect_request_type)
+            .is_some()
+    {
+        return Ok(());
+    }
+    if service_tier::conflicting_effort(payload) {
+        return Err("Conflicting reasoning_effort and reasoning.effort".into());
+    }
+    let Some(root) = payload.as_object_mut() else {
+        return Ok(());
+    };
+    if let Some(effort) = filters::request_reasoning_effort(root)
+        .as_deref()
+        .and_then(|v| service_tier::astra_effort(v, provider))
+    {
+        let reasoning = root
+            .entry("reasoning")
+            .or_insert_with(|| Value::Object(Map::new()));
+        reasoning["effort"] = Value::String(effort.to_owned());
+        root.remove("reasoning_effort");
+    }
+    Ok(())
+}
+
 pub(crate) fn compile_payload(
     payload: &mut Value,
     provider: &Provider,
@@ -77,6 +110,9 @@ pub(crate) fn compile_payload(
     engine: &str,
     wants_compact: bool,
 ) -> Result<(), String> {
+    if !wants_compact {
+        normalize_astra_effort(payload, provider, original_model)?;
+    }
     let gemini_effort = if !wants_compact {
         super::gemini_effort::route(provider, original_model)
             .map(|(preset, _)| super::gemini_effort::selected(preset, original_model, payload))
